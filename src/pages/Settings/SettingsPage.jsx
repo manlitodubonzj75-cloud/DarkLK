@@ -60,9 +60,10 @@ export const SettingsPage = () => {
   // Bottom bar vs Sidebar Navigation mode
   const [useSidebarNav, setUseSidebarNav] = useState(() => {
     try {
-      return localStorage.getItem('msal_mobile_layout_mode') === 'sidebar';
+      const saved = localStorage.getItem('msal_mobile_layout_mode');
+      return saved !== null ? saved === 'sidebar' : true;
     } catch (_) {
-      return false;
+      return true;
     }
   });
 

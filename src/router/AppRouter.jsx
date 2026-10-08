@@ -10,6 +10,7 @@ import { RecordbookPage } from '../pages/Recordbook/RecordbookPage';
 import { ConsultationsPage } from '../pages/Consultations/ConsultationsPage';
 import { MailPage } from '../pages/Mail/MailPage';
 import { SettingsPage } from '../pages/Settings/SettingsPage';
+import { MissedLessonsPage } from '../pages/MissedLessons/MissedLessonsPage';
 import { NotFoundPage } from '../pages/NotFound/NotFoundPage';
 import { LoadingSpinner } from '../components/common/LoadingSpinner';
 
@@ -63,6 +64,8 @@ export const AppRouter = () => {
           path="consultations"
           element={isCollege ? <Navigate to="/" replace /> : <ConsultationsPage />}
         />
+        <Route path="missed" element={<MissedLessonsPage />} />
+        <Route path="attendance" element={<Navigate to="/missed" replace />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>

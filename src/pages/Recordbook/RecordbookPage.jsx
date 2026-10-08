@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useAuth } from '../../context/AuthContext';
-import { lkService, formatDisplayDate, cacheService, filterSemesterProgress } from '../../api';
+import { lkService, formatDisplayDate, cacheService, filterSemesterProgress, detectActiveSemester } from '../../api';
 import { Card } from '../../components/common/Card';
 import { Badge } from '../../components/common/Badge';
 import { Icons } from '../../components/common/Icons';
@@ -170,15 +170,22 @@ export const RecordbookPage = () => {
     return sems;
   }, [currentCourse]);
 
+  const userSelectedRef = useRef(false);
+
   // Default selected semester: current active semester (e.g. 5 for Autumn semester of Course 3)
   const [selectedSemester, setSelectedSemester] = useState(() => {
-    const userSem = Number(user?.semester || studentInfo?.semester);
-    if (userSem && userSem > 0) return userSem;
-    const month = new Date().getMonth(); // 0 = Jan, 8 = Sep
-    const isAutumn = month >= 8 || month === 0;
-    const estSem = isAutumn ? (currentCourse * 2 - 1) : (currentCourse * 2);
-    return Math.min(estSem, Math.min(8, currentCourse * 2));
+    return detectActiveSemester(initialRecordbook, user, studentInfo).semester;
   });
+
+  // Keep selected semester in sync with refined course / student info if user hasn't explicitly chosen one
+  useEffect(() => {
+    if (!userSelectedRef.current) {
+      const active = detectActiveSemester(rawRecordbook, user, studentInfo).semester;
+      if (active && (!selectedSemester || selectedSemester > currentCourse * 2)) {
+        setSelectedSemester(active);
+      }
+    }
+  }, [currentCourse, user, studentInfo, rawRecordbook]);
 
   // Calculate course for selected semester: semester 1,2 => 1; 3,4 => 2; 5,6 => 3; 7,8 => 4
   const selectedCourse = useMemo(() => {
@@ -248,53 +255,40 @@ export const RecordbookPage = () => {
       const s = Number(e.semester);
       if (s === selectedSemester) return true;
       // In case 1C stored semester relative to course (1 or 2):
-      const c = Number(e.course || e.coures);
-      if (c && c === selectedCourse) {
+      if ((s === 1 || s === 2) && (e.course || e.coures)) {
+        const itemCourse = Number(e.course || e.coures);
         const relativeSem = (selectedSemester % 2 === 1) ? 1 : 2;
-        if (s === relativeSem) return true;
+        return itemCourse === selectedCourse && s === relativeSem;
       }
       return false;
     });
 
-    const fromProg = Array.isArray(progressDisciplines) ? progressDisciplines : [];
+    // If progressDisciplines are available for this semester, merge any extra metadata
+    const merged = [...fromRecordbook];
+    const existingNames = new Set(merged.map(m => (m.discipline || m.name || '').toLowerCase().trim()));
 
-    // If recordbook has entries, use them and enrich with dates/teachers from progress
-    if (fromRecordbook.length > 0) {
-      return fromRecordbook.map(rbItem => {
-        const cleanName = (rbItem.discipline || rbItem.name || '').toLowerCase().trim();
-        const progMatch = fromProg.find(p => {
-          const pName = (p.discipline || p.name || '').toLowerCase().trim();
-          return pName === cleanName || pName.includes(cleanName) || cleanName.includes(pName);
-        });
-
-        return {
-          ...rbItem,
-          date: rbItem.date || progMatch?.date,
-          teacher: rbItem.teacher || (Array.isArray(progMatch?.professors) ? progMatch.professors.join(', ') : progMatch?.teacher),
-          type: rbItem.type || progMatch?.type,
-        };
+    if (Array.isArray(progressDisciplines)) {
+      progressDisciplines.forEach(pd => {
+        const pName = (pd.discipline || pd.name || '').toLowerCase().trim();
+        if (pName && !existingNames.has(pName)) {
+          merged.push({
+            guid: pd.guid || pd.id,
+            discipline: pd.discipline || pd.name,
+            grade: pd.grade || pd.mark || '',
+            type: pd.type || 'Контроль',
+            teacher: pd.teacher || (Array.isArray(pd.professors) ? pd.professors.join(', ') : ''),
+            semester: selectedSemester,
+            course: selectedCourse,
+          });
+          existingNames.add(pName);
+        }
       });
     }
 
-    // If recordbook does not have entries yet (e.g. current upcoming 3rd course session):
-    // Use disciplines from progress!
-    if (fromProg.length > 0) {
-      return fromProg.map(p => ({
-        guid: p.guid || p.disciplineId || p.id,
-        discipline: p.discipline || p.name,
-        type: p.type || 'Экзамен',
-        date: p.date,
-        teacher: Array.isArray(p.professors) ? p.professors.join(', ') : (p.teacher || ''),
-        grade: p.grade || p.mark || '',
-        semester: selectedSemester,
-        course: selectedCourse,
-      }));
-    }
-
-    return [];
+    return merged;
   }, [rawRecordbook, progressDisciplines, selectedSemester, selectedCourse]);
 
-  // 2. All graded entries for "Вся зачётка"
+  // 2. All graded exams & credits (with actual valid positive or negative grades) across all semesters
   const gradedEntries = useMemo(() => {
     if (!Array.isArray(rawRecordbook)) return [];
     return rawRecordbook.filter(entry => hasValidGrade(entry.grade || entry.mark));
@@ -349,16 +343,18 @@ export const RecordbookPage = () => {
         <div>
           <h1 className="text-2xl font-black text-dark dark:text-white">Зачётная книжка</h1>
           <p className="text-xs text-textMuted dark:text-[#8E98A8] mt-0.5">
-            Результаты экзаменационных сессий, зачётов и предметы текущего учебного плана
+            {viewAllRecordbook
+              ? 'Все сданные зачёты и экзамены за все курсы обучения'
+              : 'Результаты сессий и текущие дисциплины с разбивкой по семестрам'}
           </p>
         </div>
 
-        {/* View toggle (only show if there are records) */}
-        {(gradedEntries.length > 0 || rawRecordbook.length > 0) && (
-          <div className="flex items-center bg-card dark:bg-[#1F2430] border border-border dark:border-[#2B3242] rounded-xl p-1 self-start sm:self-auto shadow-sm">
+        {/* View Switcher Tabs */}
+        {availableSemesters.length > 0 && (
+          <div className="flex items-center p-1 bg-surface dark:bg-[#1F2430] border border-border dark:border-[#2B3242] rounded-2xl self-start sm:self-auto shadow-sm">
             <button
               onClick={() => setViewAllRecordbook(false)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+              className={`px-3 sm:px-4 py-1.5 rounded-xl text-xs font-bold transition-all ${
                 !viewAllRecordbook
                   ? 'bg-primary dark:bg-[#1E6685] text-white shadow-sm'
                   : 'text-textMuted dark:text-[#8E98A8] hover:text-dark dark:hover:text-white'
@@ -368,7 +364,7 @@ export const RecordbookPage = () => {
             </button>
             <button
               onClick={() => setViewAllRecordbook(true)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+              className={`px-3 sm:px-4 py-1.5 rounded-xl text-xs font-bold transition-all ${
                 viewAllRecordbook
                   ? 'bg-primary dark:bg-[#1E6685] text-white shadow-sm'
                   : 'text-textMuted dark:text-[#8E98A8] hover:text-dark dark:hover:text-white'
@@ -404,7 +400,10 @@ export const RecordbookPage = () => {
                 return (
                   <button
                     key={s}
-                    onClick={() => setSelectedSemester(s)}
+                    onClick={() => {
+                      userSelectedRef.current = true;
+                      setSelectedSemester(s);
+                    }}
                     className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 ${
                       isSelected
                         ? 'bg-primary dark:bg-[#1E6685] text-white shadow-sm ring-1 ring-white/20'

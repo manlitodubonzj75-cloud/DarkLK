@@ -2,7 +2,7 @@ import { apiClient } from '../client';
 import { cacheService } from '../cacheService';
 import { cryptoStorage } from '../cryptoStorage';
 import { studentService } from './studentService';
-import { isCollegeStudent } from '../lkUtils';
+import { isCollegeStudent, detectActiveSemester } from '../lkUtils';
 import { parseCollegeProgress } from '../parsers/collegeParser';
 import { parseBachelorProgress } from '../parsers/bachelorParser';
 
@@ -13,8 +13,9 @@ export const gradesService = {
    */
   async getProgress(course = null, semester = null, options = {}) {
     const user = cryptoStorage.getUser();
-    const activeCourse = course || user?.course;
-    const activeSem = semester || user?.semester;
+    const activeInfo = detectActiveSemester([], user);
+    const activeCourse = course || user?.course || activeInfo.course;
+    const activeSem = semester || (course ? (activeInfo.isAutumn ? course * 2 - 1 : course * 2) : (user?.semester || activeInfo.semester));
 
     let query = '';
     if (activeCourse && activeSem) {
@@ -39,36 +40,17 @@ export const gradesService = {
    */
   async getProgressDetails(course = null, semester = null, disciplineId = null, options = {}) {
     const params = [];
-    if (disciplineId) params.push(`disciplineID=${disciplineId}`);
     if (course) params.push(`course=${course}`);
     if (semester) params.push(`semester=${semester}`);
-    const query = params.length > 0 ? `?${params.join('&')}` : '';
+    if (disciplineId) params.push(`disciplineID=${disciplineId}`);
     const cacheKey = `progress_details_${disciplineId || 'all'}_${course || 'all'}_${semester || 'all'}`;
 
     return cacheService.withOfflineFallback(cacheKey, async () => {
-      try {
-        const data = await apiClient(`/progress/details${query}`, {
-          timeout: options.timeout || 12000
-        });
-        if (Array.isArray(data) && data.length > 0) {
-          return data;
-        }
-      } catch (e) {
-        console.warn('Direct progress details query failed, trying fallback:', e.message);
-      }
-
-      if (query !== '') {
-        try {
-          const fallbackData = await apiClient('/progress/details', {
-            timeout: options.timeout || 12000
-          });
-          if (Array.isArray(fallbackData) && fallbackData.length > 0) {
-            return fallbackData;
-          }
-        } catch (_) {}
-      }
-
-      return [];
+      const queryString = params.length > 0 ? `?${params.join('&')}` : '';
+      const data = await apiClient(`/progress/details${queryString}`, {
+        timeout: options.timeout || 10000
+      });
+      return data || null;
     }, {
       ttl: options.ttl ?? 300000,
       forceRefresh: options.forceRefresh || false
@@ -76,24 +58,29 @@ export const gradesService = {
   },
 
   /**
-   * Unified progress parser with full module & theme details.
+   * Parse full progress tree with lesson attendances and scores.
+   * Auto-selects between Bachelor (BARS) and College parsers.
    */
   async getProgressWithLessons(currentUser = null, options = {}) {
-    const isCollege = isCollegeStudent(currentUser || cryptoStorage.getUser());
+    const user = currentUser || cryptoStorage.getUser();
+    const isCollege = isCollegeStudent(user);
+
+    const targetCourse = options.course || null;
+    const targetSemester = options.semester || null;
 
     // 1. Fetch raw progress overview and studentInfo
     const [rawProgressResult, studentInfoResult] = await Promise.allSettled([
-      this.getProgress(null, null, options),
-      studentService.getStudentInfo(options)
+      this.getProgress(targetCourse, targetSemester, options),
+      !isCollege ? studentService.getStudentInfo(options) : Promise.resolve({})
     ]);
 
     const rawProgress = rawProgressResult.status === 'fulfilled' ? rawProgressResult.value : [];
     const studentInfo = studentInfoResult.status === 'fulfilled' ? studentInfoResult.value : null;
 
-    // Detect active course and semester
-    const activeInfo = this.extractActiveSemester(rawProgress, currentUser);
-    const activeCourse = activeInfo.course;
-    const activeSemester = activeInfo.semester;
+    // Detect active course and semester accurately by calendar period or options
+    const activeInfo = this.extractActiveSemester(rawProgress, user, studentInfo);
+    const activeCourse = targetCourse || activeInfo.course;
+    const activeSemester = targetSemester || activeInfo.semester;
 
     const cacheKey = `progress_with_lessons_c${activeCourse}_s${activeSemester}`;
 
@@ -110,6 +97,7 @@ export const gradesService = {
         result = await parseCollegeProgress(rawProgress, activeCourse, activeSemester, {
           apiClient,
           cacheService,
+          studentInfo,
           options
         });
       } else {
@@ -139,25 +127,8 @@ export const gradesService = {
   /**
    * Extract active course and semester number
    */
-  extractActiveSemester(progressData, user = null) {
-    const now = new Date();
-    const isAutumn = now.getMonth() >= 8 || now.getMonth() === 0;
-
-    let activeCourse = Number(user?.course || 1);
-    let activeSemester = Number(user?.semester || (isAutumn ? (activeCourse * 2 - 1) : (activeCourse * 2)));
-
-    if (Array.isArray(progressData) && progressData.length > 0) {
-      for (const item of progressData) {
-        if (Array.isArray(item.semesters) && item.semesters.length > 0) {
-          const lastSem = item.semesters[item.semesters.length - 1];
-          activeCourse = Number(item.course || item.coures || activeCourse);
-          activeSemester = Number(lastSem.semester || lastSem.num || activeSemester);
-          return { course: activeCourse, semester: activeSemester };
-        }
-      }
-    }
-
-    return { course: activeCourse, semester: activeSemester };
+  extractActiveSemester(progressData, user = null, studentInfo = null) {
+    return detectActiveSemester(progressData, user, studentInfo);
   },
 
   /**
@@ -173,7 +144,11 @@ export const gradesService = {
     let passes = 0;
     let missedLessons = [];
 
-    if (progressData) {
+    // Official count from studentInfo / user (from lk.msal.ru official site) has top priority by default
+    const officialPasses = studentInfo?.passes ?? user?.passes ?? progressData?.officialPasses;
+    if (officialPasses !== undefined && officialPasses !== null && !isNaN(Number(officialPasses))) {
+      passes = Number(officialPasses);
+    } else if (progressData) {
       if (typeof progressData.passes === 'number') {
         passes = progressData.passes;
       } else if (Array.isArray(progressData.passes)) {
@@ -181,20 +156,19 @@ export const gradesService = {
       } else if (Array.isArray(progressData.disciplines)) {
         passes = progressData.disciplines.reduce((sum, d) => sum + (Number(d.passes) || 0), 0);
       }
-
-      if (Array.isArray(progressData.missedLessons)) {
-        missedLessons = progressData.missedLessons;
-      }
     }
 
-    // Only fallback to studentInfo.passes if progressData was not available
-    if (!progressData && studentInfo && typeof studentInfo.passes === 'number') {
-      passes = studentInfo.passes;
+    if (Array.isArray(progressData?.missedLessons)) {
+      missedLessons = progressData.missedLessons;
     }
+
+    const calculatedPasses = progressData?.calculatedPasses ?? (Array.isArray(missedLessons) ? missedLessons.length : 0);
 
     return {
       rating,
       passes,
+      officialPasses: (officialPasses !== undefined && officialPasses !== null && !isNaN(Number(officialPasses))) ? Number(officialPasses) : null,
+      calculatedPasses,
       missedLessons,
       gpa: progressData?.gpa || rating,
       unadmittedCount: progressData?.unadmittedCount || 0,

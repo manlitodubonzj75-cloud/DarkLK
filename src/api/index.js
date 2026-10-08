@@ -22,5 +22,11 @@ export {
   filterSemesterProgress,
   isCollegeStudent,
   parseLessonDate,
-  isPastDate
+  isPastDate,
+  getLessonTopic,
+  normalizeDateToISO,
+  normalizeDisciplineName,
+  matchDiscipline,
+  cleanDisciplineName,
+  datesMatch
 } from './lkService.js';

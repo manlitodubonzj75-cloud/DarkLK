@@ -1,6 +1,6 @@
 /**
  * Update Service for DarkMSAL
- * Checks GitHub Releases (Dewerro67/MSALKA) for updates, compares semver versions,
+ * Checks GitHub Releases (manlitodubonzj75-cloud/DarkLK) for updates, compares semver versions,
  * identifies matching platform assets (.ipa for iOS, .apk for Android, .user.js for Userscript, etc.),
  * and handles downloading/installing updates on user devices.
  */

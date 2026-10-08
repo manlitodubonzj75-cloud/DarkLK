@@ -1,13 +1,23 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Icons } from './Icons';
-import { TERMS_OF_USE, PRIVACY_POLICY, LEGAL_DOC_VERSION, LEGAL_DOC_DATE } from '../../constants/legalText';
+import { TERMS_OF_USE, PRIVACY_POLICY, DISCLAIMER, LEGAL_DOC_VERSION, LEGAL_DOC_DATE } from '../../constants/legalText';
 
 export const LegalModal = ({ isOpen, onClose, onAccept, initialTab = 'terms', showAcceptButton = false }) => {
   const [activeTab, setActiveTab] = useState(initialTab);
 
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
+
   if (!isOpen) return null;
 
-  const currentDoc = activeTab === 'terms' ? TERMS_OF_USE : PRIVACY_POLICY;
+  const currentDoc = activeTab === 'terms'
+    ? TERMS_OF_USE
+    : activeTab === 'disclaimer'
+      ? DISCLAIMER
+      : PRIVACY_POLICY;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/75 backdrop-blur-md animate-fade-in">
@@ -43,10 +53,10 @@ export const LegalModal = ({ isOpen, onClose, onAccept, initialTab = 'terms', sh
         </div>
 
         {/* Tab Navigation */}
-        <div className="flex border-b border-border dark:border-[#212634] bg-bg dark:bg-[#141720] px-4 sm:px-6 shrink-0">
+        <div className="flex border-b border-border dark:border-[#212634] bg-bg dark:bg-[#141720] px-2 sm:px-6 shrink-0 overflow-x-auto scrollbar-none">
           <button
             onClick={() => setActiveTab('terms')}
-            className={`py-3 px-3 sm:px-5 text-xs sm:text-sm font-bold border-b-2 transition-all flex items-center space-x-2 ${
+            className={`py-3 px-3 sm:px-4 text-xs sm:text-sm font-bold border-b-2 transition-all flex items-center space-x-1.5 whitespace-nowrap ${
               activeTab === 'terms'
                 ? 'border-primary dark:border-[#38BDF8] text-primary dark:text-[#38BDF8]'
                 : 'border-transparent text-textMuted dark:text-[#8E98A8] hover:text-dark dark:hover:text-white'
@@ -57,19 +67,30 @@ export const LegalModal = ({ isOpen, onClose, onAccept, initialTab = 'terms', sh
           </button>
           <button
             onClick={() => setActiveTab('privacy')}
-            className={`py-3 px-3 sm:px-5 text-xs sm:text-sm font-bold border-b-2 transition-all flex items-center space-x-2 ${
+            className={`py-3 px-3 sm:px-4 text-xs sm:text-sm font-bold border-b-2 transition-all flex items-center space-x-1.5 whitespace-nowrap ${
               activeTab === 'privacy'
                 ? 'border-primary dark:border-[#38BDF8] text-primary dark:text-[#38BDF8]'
                 : 'border-transparent text-textMuted dark:text-[#8E98A8] hover:text-dark dark:hover:text-white'
             }`}
           >
             <Icons.Lock size={16} />
-            <span>Политика конфиденциальности</span>
+            <span>Конфиденциальность</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('disclaimer')}
+            className={`py-3 px-3 sm:px-4 text-xs sm:text-sm font-bold border-b-2 transition-all flex items-center space-x-1.5 whitespace-nowrap ${
+              activeTab === 'disclaimer'
+                ? 'border-primary dark:border-[#38BDF8] text-primary dark:text-[#38BDF8]'
+                : 'border-transparent text-textMuted dark:text-[#8E98A8] hover:text-dark dark:hover:text-white'
+            }`}
+          >
+            <Icons.AlertCircle size={16} />
+            <span>Отказ от ответственности</span>
           </button>
         </div>
 
         {/* Document Subtitle & Banner */}
-        <div className="px-5 sm:px-6 pt-4 pb-2 shrink-0 bg-primary/5 dark:bg-[#1E6685]/10 border-b border-border/40 dark:border-[#212634]">
+        <div className="px-5 sm:px-6 pt-4 pb-2.5 shrink-0 bg-primary/5 dark:bg-[#1E6685]/10 border-b border-border/40 dark:border-[#212634]">
           <h3 className="text-xs sm:text-sm font-bold text-dark dark:text-white">
             {currentDoc.title}
           </h3>

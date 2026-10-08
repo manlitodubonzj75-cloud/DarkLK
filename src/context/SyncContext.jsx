@@ -7,7 +7,8 @@ import {
   recordbookService,
   cacheService,
   formatISODate,
-  getMondayOfWeek
+  getMondayOfWeek,
+  detectActiveSemester
 } from '../api';
 
 const SyncContext = createContext(null);
@@ -49,8 +50,9 @@ export const SyncProvider = ({ children }) => {
     const cachedWeek = cacheService.get(`schedule_${mondayISO}_${sundayISO}`);
     const todayLessons = scheduleService.extractTodayLessons(cachedWeek, todayISO);
 
+    const activeSem = detectActiveSemester([], user).semester;
     const cachedProgress = cacheService.get('progress_with_lessons_latest') ||
-      (user?.course ? cacheService.get(`progress_with_lessons_c${user.course}_s${user.semester || 1}`) : null);
+      (user?.course ? cacheService.get(`progress_with_lessons_c${user.course}_s${activeSem}`) : null);
     const cachedStudentInfo = cacheService.get('student_info');
 
     const stats = gradesService.normalizeStudentStats(cachedProgress, cachedStudentInfo, user);
@@ -94,10 +96,11 @@ export const SyncProvider = ({ children }) => {
         ? scheduleRes.value
         : cacheService.get(`schedule_${mondayISO}_${sundayISO}`);
 
+      const activeSem = detectActiveSemester([], user).semester;
       const progressData = progressRes.status === 'fulfilled' && progressRes.value
         ? progressRes.value
         : (cacheService.get('progress_with_lessons_latest') ||
-           (user?.course ? cacheService.get(`progress_with_lessons_c${user.course}_s${user.semester || 1}`) : null));
+           (user?.course ? cacheService.get(`progress_with_lessons_c${user.course}_s${activeSem}`) : null));
 
       const studentInfo = studentInfoRes.status === 'fulfilled' && studentInfoRes.value
         ? studentInfoRes.value

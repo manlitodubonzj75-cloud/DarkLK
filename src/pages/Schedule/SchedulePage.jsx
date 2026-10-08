@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useAuth } from '../../context/AuthContext';
-import { lkService, formatISODate, getMondayOfWeek, formatLessonTime, cacheService } from '../../api';
+import { lkService, formatISODate, getMondayOfWeek, formatLessonTime, getLessonTopic, cacheService } from '../../api';
 import { Card } from '../../components/common/Card';
 import { Badge } from '../../components/common/Badge';
 import { Icons } from '../../components/common/Icons';
@@ -8,7 +8,7 @@ import { LoadingSpinner } from '../../components/common/LoadingSpinner';
 import { ErrorMessage } from '../../components/common/ErrorMessage';
 
 export const SchedulePage = () => {
-  const { isCollege } = useAuth();
+  const { user, isCollege } = useAuth();
   const [viewMode, setViewMode] = useState('week'); // 'week' | 'month'
   const [currentMonday, setCurrentMonday] = useState(() => getMondayOfWeek(new Date()));
   const [currentMonthDate, setCurrentMonthDate] = useState(() => {
@@ -16,6 +16,35 @@ export const SchedulePage = () => {
     return new Date(d.getFullYear(), d.getMonth(), 1);
   });
   const [selectedDateISO, setSelectedDateISO] = useState(() => formatISODate(new Date()));
+
+  const [progressData, setProgressData] = useState(() => {
+    return cacheService.get("progress_with_lessons_latest") || null;
+  });
+
+  useEffect(() => {
+    if (!progressData) {
+      const cached = cacheService.get("progress_with_lessons_latest");
+      if (cached) {
+        setProgressData(cached);
+      } else {
+        lkService.getProgressWithLessons(user).then(res => {
+          if (res) setProgressData(res);
+        }).catch(() => {});
+      }
+    }
+
+    const handleProgressUpdate = (e) => {
+      if (e.detail) {
+        setProgressData(e.detail);
+      } else {
+        const latest = cacheService.get("progress_with_lessons_latest");
+        if (latest) setProgressData(latest);
+      }
+    };
+
+    window.addEventListener("msal-progress-updated", handleProgressUpdate);
+    return () => window.removeEventListener("msal-progress-updated", handleProgressUpdate);
+  }, [user, progressData]);
 
   // Cache helper for a week
   const getCachedWeek = (mon) => {
@@ -425,37 +454,50 @@ export const SchedulePage = () => {
         </Card>
       ) : (
         <div className="space-y-3 w-full min-w-0">
-          {lessons.map((lesson, idx) => (
-            <Card key={lesson.id || idx} className="p-4 sm:p-5 hover:border-accent dark:hover:border-[#38BDF8] transition-colors border border-border dark:border-[#2B3242] overflow-hidden w-full min-w-0 shadow-sm">
-              {/* Top row: Time badge on left, Lesson Type & Corps on right */}
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 w-full min-w-0">
-                <div className="px-2.5 py-1 rounded-lg bg-primary/10 text-primary dark:text-[#38BDF8] font-bold text-xs sm:text-sm shrink-0">
-                  {formatLessonTime(lesson) || "Пара"}
+          {lessons.map((lesson, idx) => {
+            const lessonTopic = getLessonTopic(lesson, selectedDateISO, progressData);
+            return (
+              <Card key={lesson.id || idx} className="p-4 sm:p-5 hover:border-accent dark:hover:border-[#38BDF8] transition-colors border border-border dark:border-[#2B3242] overflow-hidden w-full min-w-0 shadow-sm">
+                {/* Top row: Time badge on left, Lesson Type & Corps on right */}
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 w-full min-w-0">
+                  <div className="px-2.5 py-1 rounded-lg bg-primary/10 text-primary dark:text-[#38BDF8] font-bold text-xs sm:text-sm shrink-0">
+                    {formatLessonTime(lesson) || "Пара"}
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-1.5 min-w-0 max-w-[60%] sm:max-w-none">
+                    {lesson.type && (
+                      <Badge 
+                        type={lesson.type === 'Консультация' ? 'secondary' : 'primary'}
+                        className="max-w-[180px] sm:max-w-[280px] truncate text-[11px] font-semibold"
+                        title={lesson.type}
+                      >
+                        {lesson.type}
+                      </Badge>
+                    )}
+                    {lesson.corps && (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-bg dark:bg-[#181C26] text-textMuted dark:text-[#8E98A8] border border-border dark:border-[#2B3242] shrink-0">
+                        {lesson.corps}
+                      </span>
+                    )}
+                  </div>
                 </div>
-                <div className="flex flex-wrap items-center justify-end gap-1.5 min-w-0 max-w-[60%] sm:max-w-none">
-                  {lesson.type && (
-                    <Badge 
-                      type={lesson.type === 'Консультация' ? 'secondary' : 'primary'}
-                      className="max-w-[180px] sm:max-w-[280px] truncate text-[11px] font-semibold"
-                      title={lesson.type}
-                    >
-                      {lesson.type}
-                    </Badge>
-                  )}
-                  {lesson.corps && (
-                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-bg dark:bg-[#181C26] text-textMuted dark:text-[#8E98A8] border border-border dark:border-[#2B3242] shrink-0">
-                      {lesson.corps}
+
+                {/* Middle row: Full Discipline Title */}
+                <h4 className="text-base sm:text-lg font-bold text-dark dark:text-white leading-snug break-words">
+                  {lesson.discipline || lesson.subject}
+                </h4>
+
+                {/* Seminar Topic */}
+                {lessonTopic && (
+                  <div className="mt-2.5 text-xs sm:text-sm text-textMuted dark:text-[#8E98A8] flex items-start gap-2 leading-relaxed bg-bg/60 dark:bg-[#181C26]/70 p-2.5 rounded-xl border border-border/60 dark:border-[#2B3242]/60">
+                    <Icons.BookOpen size={16} className="text-secondary dark:text-[#38BDF8] shrink-0 mt-0.5" />
+                    <span className="text-dark dark:text-[#E2E8F0] break-words">
+                      <span className="font-semibold text-textMuted dark:text-[#8E98A8]">Тема: </span>
+                      {lessonTopic}
                     </span>
-                  )}
-                </div>
-              </div>
+                  </div>
+                )}
 
-              {/* Middle row: Full Discipline Title */}
-              <h4 className="text-base sm:text-lg font-bold text-dark dark:text-white leading-snug break-words">
-                {lesson.discipline || lesson.subject}
-              </h4>
-
-              {/* Bottom row: Auditory & Teacher */}
+                {/* Bottom row: Auditory & Teacher */}
               {(lesson.auditory || lesson.teacher) && (
                 <div className="mt-3 pt-2.5 border-t border-border dark:border-[#2B3242] flex flex-wrap items-center justify-between gap-2 text-xs text-textMuted dark:text-[#8E98A8]">
                   {lesson.auditory && (
@@ -471,7 +513,8 @@ export const SchedulePage = () => {
                 </div>
               )}
             </Card>
-          ))}
+          );
+        })}
         </div>
       )}
     </div>

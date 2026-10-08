@@ -1,5 +1,6 @@
 import { apiClient, tryRefreshToken } from './client.js';
 import { cryptoStorage } from './cryptoStorage.js';
+import { parseJwtPayload } from './lkUtils.js';
 
 export const authService = {
   /**
@@ -15,6 +16,13 @@ export const authService = {
     });
 
     if (data && data.access_token) {
+      const tokenPayload = parseJwtPayload(data.access_token);
+      if (tokenPayload) {
+        if (!data.id && tokenPayload.id) data.id = tokenPayload.id;
+        if (!data.role && tokenPayload.role) data.role = tokenPayload.role;
+        if (!data.subrole && tokenPayload.subrole) data.subrole = tokenPayload.subrole;
+      }
+
       cryptoStorage.setTokens(data.access_token, data.refresh_token || null);
       cryptoStorage.saveCredentials(username, password);
 
@@ -113,9 +121,19 @@ export const authService = {
 
     // 1. If we have a token, attempt to validate with current session with 5s timeout
     if (token) {
+      const tokenPayload = parseJwtPayload(token);
+      if (tokenPayload?.subrole && offlineUser && !offlineUser.subrole) {
+        offlineUser.subrole = tokenPayload.subrole;
+      }
+
       try {
         const user = await this.checkSession(token);
         if (user) {
+          if (tokenPayload) {
+            if (!user.id && tokenPayload.id) user.id = tokenPayload.id;
+            if (!user.role && tokenPayload.role) user.role = tokenPayload.role;
+            if (!user.subrole && tokenPayload.subrole) user.subrole = tokenPayload.subrole;
+          }
           const merged = { ...(offlineUser || {}), ...user };
           this.cacheUser(merged);
           return { user: merged, token, isOffline: false };
@@ -139,8 +157,14 @@ export const authService = {
         const refreshed = await tryRefreshToken();
         if (refreshed) {
           const newToken = cryptoStorage.getToken();
+          const tokenPayload = parseJwtPayload(newToken);
           const user = await this.checkSession(newToken).catch(() => offlineUser);
           const finalUser = user || offlineUser || { username: savedLogin, name: savedLogin };
+          if (tokenPayload) {
+            if (!finalUser.id && tokenPayload.id) finalUser.id = tokenPayload.id;
+            if (!finalUser.role && tokenPayload.role) finalUser.role = tokenPayload.role;
+            if (!finalUser.subrole && tokenPayload.subrole) finalUser.subrole = tokenPayload.subrole;
+          }
           this.cacheUser(finalUser);
           return { user: finalUser, token: newToken, isOffline: false };
         }

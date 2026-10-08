@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
@@ -26,19 +26,307 @@ export const AppShell = () => {
   // Mobile layout mode: 'bottombar' vs 'sidebar' (hides bottom nav completely, puts all navigation + actions into sidebar drawer)
   const [mobileLayoutMode, setMobileLayoutMode] = useState(() => {
     try {
-      return localStorage.getItem('msal_mobile_layout_mode') || 'bottombar';
+      return localStorage.getItem('msal_mobile_layout_mode') || 'sidebar';
     } catch (_) {
-      return 'bottombar';
+      return 'sidebar';
     }
   });
 
-  // Mobile side drawer state
+  // Mobile side drawer state & swipe handling
   const [isMobileDrawerOpen, setIsMobileDrawerOpen] = useState(false);
+  const drawerRef = useRef(null);
+  const backdropRef = useRef(null);
+  const isDrawerOpenRef = useRef(isMobileDrawerOpen);
+  isDrawerOpenRef.current = isMobileDrawerOpen;
+  const mobileLayoutModeRef = useRef(mobileLayoutMode);
+  mobileLayoutModeRef.current = mobileLayoutMode;
 
-  // Close drawer on route change
+  const justSwipedRef = useRef(false);
+  const cleanupTimerRef = useRef(null);
+  const touchSessionRef = useRef({
+    active: false,
+    startX: 0,
+    startY: 0,
+    startTime: 0,
+    isDragging: false,
+    directionDetermined: false,
+  });
+
+  // Close drawer on route change & clear inline styles
   useEffect(() => {
     setIsMobileDrawerOpen(false);
+    if (drawerRef.current) {
+      drawerRef.current.style.transform = '';
+      drawerRef.current.style.transition = '';
+    }
+    if (backdropRef.current) {
+      backdropRef.current.style.opacity = '';
+      backdropRef.current.style.transition = '';
+      backdropRef.current.style.pointerEvents = '';
+    }
   }, [location.pathname]);
+
+  // Prevent accidental clicks on elements right after a drag gesture finishes
+  useEffect(() => {
+    const handleClickCapture = (e) => {
+      if (justSwipedRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener('click', handleClickCapture, true);
+    return () => window.removeEventListener('click', handleClickCapture, true);
+  }, []);
+
+  // Native smooth swipe gestures to open (left-to-right) and close (right-to-left) side drawer
+  useEffect(() => {
+    const handleTouchStart = (e) => {
+      if (e.touches.length > 1) return;
+      if (window.innerWidth >= 768) return;
+      if (mobileLayoutModeRef.current !== 'sidebar') return;
+
+      // Ignore touches if an active modal or legal dialog is open
+      if (
+        document.querySelector('[role="dialog"]') ||
+        document.querySelector('.modal-container') ||
+        document.querySelector('[data-modal]') ||
+        showUpdateModal ||
+        Boolean(legalModalTab) ||
+        showLegalGate
+      ) {
+        return;
+      }
+
+      const touch = e.touches[0];
+      const isOpen = isDrawerOpenRef.current;
+
+      // When drawer is closed: only trigger from near the left edge (<= 50px)
+      const EDGE_WIDTH = 50;
+      if (!isOpen) {
+        if (touch.clientX > EDGE_WIDTH) return;
+        if (e.target?.closest('input, textarea, select, [data-no-drawer-swipe]')) return;
+      }
+
+      if (cleanupTimerRef.current) {
+        clearTimeout(cleanupTimerRef.current);
+        cleanupTimerRef.current = null;
+      }
+
+      touchSessionRef.current = {
+        active: true,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        startTime: Date.now(),
+        isDragging: false,
+        directionDetermined: false,
+      };
+    };
+
+    const handleTouchMove = (e) => {
+      const session = touchSessionRef.current;
+      if (!session.active) return;
+      if (e.touches.length > 1) {
+        session.active = false;
+        return;
+      }
+
+      const touch = e.touches[0];
+      const deltaX = touch.clientX - session.startX;
+      const deltaY = touch.clientY - session.startY;
+      const absX = Math.abs(deltaX);
+      const absY = Math.abs(deltaY);
+      const isOpen = isDrawerOpenRef.current;
+
+      if (!session.directionDetermined) {
+        // Wait until displacement is at least 8px before determining horizontal vs vertical intent
+        if (absX < 8 && absY < 8) return;
+
+        session.directionDetermined = true;
+
+        // If vertical movement dominates, let the user scroll smoothly without gesture conflict
+        if (absY >= absX) {
+          session.active = false;
+          return;
+        }
+
+        // If drawer is closed: only swiping right can open it
+        if (!isOpen && deltaX <= 0) {
+          session.active = false;
+          return;
+        }
+
+        // If drawer is open: only swiping left can close it
+        if (isOpen && deltaX >= 0) {
+          session.active = false;
+          return;
+        }
+
+        session.isDragging = true;
+      }
+
+      if (!session.isDragging) return;
+
+      // Prevent native vertical bounce/scroll while actively dragging drawer
+      if (e.cancelable) {
+        e.preventDefault();
+      }
+
+      const drawerEl = drawerRef.current;
+      const backdropEl = backdropRef.current;
+      if (!drawerEl || !backdropEl) return;
+
+      const drawerWidth = drawerEl.offsetWidth || Math.min(288, window.innerWidth * 0.82);
+
+      if (!isOpen) {
+        // Swiping left-to-right to open drawer
+        const clampedDeltaX = Math.min(drawerWidth, Math.max(0, deltaX));
+        const currentTranslateX = -drawerWidth + clampedDeltaX;
+        const progress = Math.min(1, Math.max(0, clampedDeltaX / drawerWidth));
+
+        drawerEl.style.transition = 'none';
+        drawerEl.style.transform = `translateX(${currentTranslateX}px)`;
+
+        backdropEl.style.transition = 'none';
+        backdropEl.style.opacity = progress.toFixed(3);
+        backdropEl.style.pointerEvents = 'auto';
+      } else {
+        // Swiping right-to-left to close drawer
+        const clampedDeltaX = Math.max(-drawerWidth, Math.min(0, deltaX));
+        const currentTranslateX = clampedDeltaX;
+        const progress = Math.max(0, Math.min(1, 1 - Math.abs(clampedDeltaX) / drawerWidth));
+
+        drawerEl.style.transition = 'none';
+        drawerEl.style.transform = `translateX(${currentTranslateX}px)`;
+
+        backdropEl.style.transition = 'none';
+        backdropEl.style.opacity = progress.toFixed(3);
+        backdropEl.style.pointerEvents = 'auto';
+      }
+    };
+
+    const handleTouchEnd = (e) => {
+      const session = touchSessionRef.current;
+      if (!session.active) return;
+
+      if (!session.isDragging) {
+        session.active = false;
+        return;
+      }
+
+      const drawerEl = drawerRef.current;
+      const backdropEl = backdropRef.current;
+      const touch = e.changedTouches ? e.changedTouches[0] : null;
+      const deltaX = touch ? touch.clientX - session.startX : 0;
+      const deltaTime = Math.max(1, Date.now() - session.startTime);
+      const velocityX = deltaX / deltaTime; // px / ms
+      const isOpen = isDrawerOpenRef.current;
+
+      const drawerWidth = drawerEl?.offsetWidth || Math.min(288, window.innerWidth * 0.82);
+
+      let targetOpen = isOpen;
+
+      if (!isOpen) {
+        const passedDistance = deltaX > drawerWidth * 0.35;
+        const passedVelocity = deltaX > 35 && velocityX > 0.3;
+        targetOpen = passedDistance || passedVelocity;
+      } else {
+        const passedDistance = deltaX < -drawerWidth * 0.35;
+        const passedVelocity = deltaX < -35 && velocityX < -0.3;
+        targetOpen = !(passedDistance || passedVelocity);
+      }
+
+      justSwipedRef.current = true;
+      setTimeout(() => {
+        justSwipedRef.current = false;
+      }, 120);
+
+      session.active = false;
+      session.isDragging = false;
+
+      if (drawerEl && backdropEl) {
+        drawerEl.style.transition = 'transform 200ms cubic-bezier(0.16, 1, 0.3, 1)';
+        backdropEl.style.transition = 'opacity 200ms cubic-bezier(0.16, 1, 0.3, 1)';
+
+        if (targetOpen) {
+          drawerEl.style.transform = 'translateX(0px)';
+          backdropEl.style.opacity = '1';
+          backdropEl.style.pointerEvents = 'auto';
+        } else {
+          drawerEl.style.transform = 'translateX(-100%)';
+          backdropEl.style.opacity = '0';
+          backdropEl.style.pointerEvents = 'none';
+        }
+
+        if (cleanupTimerRef.current) clearTimeout(cleanupTimerRef.current);
+        cleanupTimerRef.current = setTimeout(() => {
+          if (drawerEl) {
+            drawerEl.style.transform = '';
+            drawerEl.style.transition = '';
+          }
+          if (backdropEl) {
+            backdropEl.style.opacity = '';
+            backdropEl.style.transition = '';
+            backdropEl.style.pointerEvents = '';
+          }
+        }, 220);
+      }
+
+      setIsMobileDrawerOpen(targetOpen);
+    };
+
+    const handleTouchCancel = () => {
+      const session = touchSessionRef.current;
+      if (!session.active) return;
+
+      const drawerEl = drawerRef.current;
+      const backdropEl = backdropRef.current;
+      const isOpen = isDrawerOpenRef.current;
+
+      if (session.isDragging && drawerEl && backdropEl) {
+        drawerEl.style.transition = 'transform 200ms ease-out';
+        backdropEl.style.transition = 'opacity 200ms ease-out';
+
+        if (isOpen) {
+          drawerEl.style.transform = 'translateX(0px)';
+          backdropEl.style.opacity = '1';
+          backdropEl.style.pointerEvents = 'auto';
+        } else {
+          drawerEl.style.transform = 'translateX(-100%)';
+          backdropEl.style.opacity = '0';
+          backdropEl.style.pointerEvents = 'none';
+        }
+
+        if (cleanupTimerRef.current) clearTimeout(cleanupTimerRef.current);
+        cleanupTimerRef.current = setTimeout(() => {
+          if (drawerEl) {
+            drawerEl.style.transform = '';
+            drawerEl.style.transition = '';
+          }
+          if (backdropEl) {
+            backdropEl.style.opacity = '';
+            backdropEl.style.transition = '';
+            backdropEl.style.pointerEvents = '';
+          }
+        }, 220);
+      }
+
+      session.active = false;
+      session.isDragging = false;
+    };
+
+    window.addEventListener('touchstart', handleTouchStart, { capture: true, passive: true });
+    window.addEventListener('touchmove', handleTouchMove, { capture: true, passive: false });
+    window.addEventListener('touchend', handleTouchEnd, { capture: true, passive: true });
+    window.addEventListener('touchcancel', handleTouchCancel, { capture: true, passive: true });
+
+    return () => {
+      window.removeEventListener('touchstart', handleTouchStart, { capture: true });
+      window.removeEventListener('touchmove', handleTouchMove, { capture: true });
+      window.removeEventListener('touchend', handleTouchEnd, { capture: true });
+      window.removeEventListener('touchcancel', handleTouchCancel, { capture: true });
+      if (cleanupTimerRef.current) clearTimeout(cleanupTimerRef.current);
+    };
+  }, [showUpdateModal, legalModalTab, showLegalGate]);
 
   // Listen for layout changes from SettingsPage
   useEffect(() => {
@@ -241,6 +529,7 @@ export const AppShell = () => {
         <>
           {/* Backdrop */}
           <div
+            ref={backdropRef}
             onClick={() => setIsMobileDrawerOpen(false)}
             className={`md:hidden fixed inset-0 z-40 bg-black/60 backdrop-blur-sm transition-opacity duration-200 ${
               isMobileDrawerOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
@@ -249,6 +538,7 @@ export const AppShell = () => {
 
           {/* Drawer Sheet */}
           <aside
+            ref={drawerRef}
             className={`md:hidden fixed top-0 bottom-0 left-0 w-72 max-w-[82vw] z-50 bg-primary dark:bg-[#12151B] text-white flex flex-col shadow-2xl transition-transform duration-200 ease-out pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))] border-r border-white/10 dark:border-[#212634] ${
               isMobileDrawerOpen ? 'translate-x-0' : '-translate-x-full'
             }`}

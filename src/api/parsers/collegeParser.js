@@ -142,7 +142,12 @@ export async function parseCollegeProgress(rawProgress, activeCourse, activeSeme
     if (!access) unadmittedCount++;
 
     // Clean info / debtReport
-    const info = (d.debtReport || d.info || '').toString().replace(/[\r\n]+/g, ' ').replace(/#/g, ' • ').trim();
+    const rawDebt = (d.debtReport || d.info || '').toString();
+    const debts = rawDebt
+      .split('#')
+      .map(s => s.trim().replace(/[\r\n]+/g, ' '))
+      .filter(Boolean);
+    const info = debts.join(' • ');
 
     // Average grade for discipline
     const avgGrade = discGrades.length > 0
@@ -159,6 +164,8 @@ export async function parseCollegeProgress(rawProgress, activeCourse, activeSeme
       professors,
       access,
       info,
+      debts,
+      hasDebts: debts.length > 0 && !access,
       passes,
       grades: discGrades,
       avgGrade,

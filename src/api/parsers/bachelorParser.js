@@ -31,6 +31,39 @@ function parseGrade(val) {
   return 0;
 }
 
+function parseLessonDate(dateStr) {
+  if (!dateStr) return null;
+  const s = String(dateStr).trim();
+  const ddmmyyyy = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})/);
+  if (ddmmyyyy) {
+    const day = parseInt(ddmmyyyy[1], 10);
+    const month = parseInt(ddmmyyyy[2], 10) - 1;
+    const year = parseInt(ddmmyyyy[3], 10);
+    return new Date(year, month, day);
+  }
+  const yyyymmdd = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (yyyymmdd) {
+    const year = parseInt(yyyymmdd[1], 10);
+    const month = parseInt(yyyymmdd[2], 10) - 1;
+    const day = parseInt(yyyymmdd[3], 10);
+    return new Date(year, month, day);
+  }
+  const iso = new Date(s);
+  if (!isNaN(iso.getTime())) return iso;
+  return null;
+}
+
+function isPastDate(d) {
+  if (!d) return true;
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (d < todayStart) return true;
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+    return now.getHours() >= 16;
+  }
+  return false;
+}
+
 function filterSemesterProgress(data = [], course, semester) {
   if (!Array.isArray(data) || data.length === 0) return [];
   const c = Number(course);
@@ -200,18 +233,9 @@ export async function parseBachelorProgress(
           m.themes.forEach((t) => {
             if (Array.isArray(t.items)) {
               t.items.forEach((it) => {
-                const isMissed = it.missed === 1 || it.missed === "1" || it.turnout === false || it.turnout === "false";
-                if (isMissed) {
-                  passes++;
-                  totalPasses++;
-                  allMissedLessons.push({
-                    discipline: discName,
-                    date: it.date || t.date || '',
-                    teacher: it.teacher || (Array.isArray(d.professors) ? d.professors[0] : (d.teacher || '')),
-                    theme: it.theme || t.theme || it.name || 'Занятие',
-                    subgroup: it.subgroup || 0
-                  });
-                }
+                const lessonDateStr = it.date || t.date || '';
+                const parsedDate = parseLessonDate(lessonDateStr);
+                const isPast = isPastDate(parsedDate);
 
                 let grade = parseGrade(it.ball);
                 if (grade === 0 && it.ratings) {
@@ -232,6 +256,26 @@ export async function parseBachelorProgress(
                 if (grade > 0) {
                   discGrades.push(grade);
                   allGrades.push(grade);
+                }
+
+                // Absences detection:
+                // 1. Explicitly marked missed: missed === 1
+                // 2. Or turnout === false on a past date with no positive grade
+                const isExplicitMissed = it.missed === 1 || it.missed === "1";
+                const isTurnoutAbsent = (it.turnout === false || it.turnout === "false") && isPast && grade === 0;
+                const isMissed = isExplicitMissed || isTurnoutAbsent;
+
+                if (isMissed) {
+                  passes++;
+                  totalPasses++;
+                  allMissedLessons.push({
+                    discipline: discName,
+                    date: lessonDateStr,
+                    teacher: it.teacher || (Array.isArray(d.professors) ? d.professors[0] : (d.teacher || '')),
+                    theme: it.theme || t.theme || it.name || 'Занятие',
+                    subgroup: it.subgroup || 0,
+                    isExplicit: isExplicitMissed
+                  });
                 }
               });
             }
@@ -273,9 +317,29 @@ export async function parseBachelorProgress(
     };
   });
 
-  // If detailed calculation didn't find any missed lessons, check studentInfo fallback
-  if (totalPasses === 0 && studentInfo && typeof studentInfo.passes === "number") {
-    totalPasses = studentInfo.passes;
+  // Official passes from studentInfo (reported by lk.msal.ru official count) has priority by default!
+  const officialPasses = (studentInfo?.passes !== undefined && studentInfo?.passes !== null && !isNaN(Number(studentInfo.passes)))
+    ? Number(studentInfo.passes)
+    : null;
+
+  // Sort missed lessons newest date first
+  allMissedLessons.sort((a, b) => {
+    const da = parseLessonDate(a.date);
+    const db = parseLessonDate(b.date);
+    if (da && db) return db.getTime() - da.getTime();
+    return 0;
+  });
+
+  const explicitOnly = allMissedLessons.filter(m => m.isExplicit);
+  let finalMissedLessons = allMissedLessons;
+  if (officialPasses !== null && officialPasses !== undefined) {
+    if (explicitOnly.length > 0) {
+      finalMissedLessons = explicitOnly.length <= officialPasses ? explicitOnly : explicitOnly.slice(0, officialPasses);
+    } else {
+      finalMissedLessons = allMissedLessons.slice(0, officialPasses);
+    }
+  } else if (explicitOnly.length > 0) {
+    finalMissedLessons = explicitOnly;
   }
 
   const overallGpa = allGrades.length > 0
@@ -295,8 +359,10 @@ export async function parseBachelorProgress(
     course: activeCourse,
     semester: activeSemester,
     disciplines: enrichedDisciplines,
-    passes: totalPasses,
-    missedLessons: allMissedLessons,
+    passes: officialPasses !== null ? officialPasses : totalPasses,
+    officialPasses,
+    calculatedPasses: totalPasses,
+    missedLessons: finalMissedLessons,
     gpa: overallGpa,
     rating: studentInfo?.reting ? String(studentInfo.reting) : overallGpa,
     unadmittedCount,
