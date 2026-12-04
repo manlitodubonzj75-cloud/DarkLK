@@ -1,6 +1,15 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
-import { lkService, formatISODate, getMondayOfWeek, formatLessonTime, getLessonTopic, cacheService } from '../../api';
+import {
+  lkService,
+  scheduleService,
+  formatISODate,
+  getMondayOfWeek,
+  formatLessonTime,
+  getLessonTopic,
+  cacheService
+} from '../../api';
 import { Card } from '../../components/common/Card';
 import { Badge } from '../../components/common/Badge';
 import { Icons } from '../../components/common/Icons';
@@ -9,6 +18,7 @@ import { ErrorMessage } from '../../components/common/ErrorMessage';
 
 export const SchedulePage = () => {
   const { user, isCollege } = useAuth();
+  const navigate = useNavigate();
   const [viewMode, setViewMode] = useState('week'); // 'week' | 'month'
   const [currentMonday, setCurrentMonday] = useState(() => getMondayOfWeek(new Date()));
   const [currentMonthDate, setCurrentMonthDate] = useState(() => {
@@ -46,60 +56,56 @@ export const SchedulePage = () => {
     return () => window.removeEventListener("msal-progress-updated", handleProgressUpdate);
   }, [user, progressData]);
 
-  // Cache helper for a week
-  const getCachedWeek = (mon) => {
-    const from = formatISODate(mon);
-    const toDate = new Date(mon);
-    toDate.setDate(mon.getDate() + 6);
-    const to = formatISODate(toDate);
-    const cached = cacheService.get(`schedule_${from}_${to}`);
-    return Array.isArray(cached) && cached.length > 0 ? cached : null;
-  };
+  // Initial synchronous cache hydration (0ms cold start)
+  const initialCached = useMemo(() => {
+    return scheduleService.getCachedWeek(getMondayOfWeek(new Date()));
+  }, []);
 
-  const initialCached = getCachedWeek(currentMonday);
   const [scheduleData, setScheduleData] = useState(() => initialCached || []);
-  const [isLoading, setIsLoading] = useState(() => !initialCached);
+  const [isLoading, setIsLoading] = useState(() => initialCached === null);
   const [error, setError] = useState(null);
+  const [isUnpublished, setIsUnpublished] = useState(false);
 
-  // Fetch Week Schedule
-  const fetchWeekSchedule = useCallback(async (monday) => {
-    const cached = getCachedWeek(monday);
-    if (cached) {
+  // Fetch Week Schedule with true Stale-While-Revalidate
+  const fetchWeekSchedule = useCallback(async (monday, forceRefresh = false) => {
+    const cached = scheduleService.getCachedWeek(monday);
+    if (cached !== null) {
       setScheduleData(cached);
       setIsLoading(false);
     } else {
       setIsLoading(true);
     }
     setError(null);
+
     try {
-      const data = await lkService.getScheduleWeek(monday);
-      if (Array.isArray(data) && data.length > 0) {
+      const data = await lkService.getScheduleWeek(monday, { forceRefresh });
+      if (Array.isArray(data)) {
         setScheduleData(data);
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("app-schedule-updated"));
         }
       }
     } catch (err) {
-      if (!cached) {
+      if (cached === null) {
         setError(err.message || 'Не удалось загрузить расписание недели');
       }
     } finally {
+      const sunday = new Date(monday);
+      sunday.setDate(sunday.getDate() + 6);
+      setIsUnpublished(scheduleService.isUnpublishedRange(formatISODate(monday), formatISODate(sunday)));
       setIsLoading(false);
     }
   }, []);
 
-  // Fetch Month Schedule (using getScheduleRange from 1st of month to last of month)
-  const fetchMonthSchedule = useCallback(async (monthDate) => {
+  // Fetch Month Schedule with true Stale-While-Revalidate
+  const fetchMonthSchedule = useCallback(async (monthDate, forceRefresh = false) => {
     const year = monthDate.getFullYear();
     const month = monthDate.getMonth();
-    const firstDay = new Date(year, month, 1);
-    const lastDay = new Date(year, month + 1, 0);
+    const firstDay = formatISODate(new Date(year, month, 1));
+    const lastDay = formatISODate(new Date(year, month + 1, 0));
 
-    const from = formatISODate(firstDay);
-    const to = formatISODate(lastDay);
-
-    const cached = cacheService.get(`schedule_${from}_${to}`);
-    if (cached && Array.isArray(cached) && cached.length > 0) {
+    const cached = scheduleService.getCachedRange(firstDay, lastDay);
+    if (cached !== null) {
       setScheduleData(cached);
       setIsLoading(false);
     } else {
@@ -108,15 +114,16 @@ export const SchedulePage = () => {
     setError(null);
 
     try {
-      const data = await lkService.getScheduleRange(from, to);
-      if (Array.isArray(data) && data.length > 0) {
+      const data = await lkService.getScheduleRange(firstDay, lastDay, { forceRefresh });
+      if (Array.isArray(data)) {
         setScheduleData(data);
       }
     } catch (err) {
-      if (!cached) {
+      if (cached === null) {
         setError(err.message || 'Не удалось загрузить расписание на месяц');
       }
     } finally {
+      setIsUnpublished(scheduleService.isUnpublishedRange(firstDay, lastDay));
       setIsLoading(false);
     }
   }, []);
@@ -130,23 +137,25 @@ export const SchedulePage = () => {
     }
   }, [viewMode, currentMonday, currentMonthDate, fetchWeekSchedule, fetchMonthSchedule]);
 
+  // Idle background prefetching of future weeks & months so the user never encounters a loading screen
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+        window.requestIdleCallback(() => scheduleService.prefetchUpcoming(currentMonday), { timeout: 4000 });
+      } else {
+        scheduleService.prefetchUpcoming(currentMonday);
+      }
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [currentMonday]);
+
   // Listen for mobile pull-to-refresh
   useEffect(() => {
     const handlePullRefresh = () => {
       if (viewMode === 'week') {
-        const from = formatISODate(currentMonday);
-        const toDate = new Date(currentMonday);
-        toDate.setDate(currentMonday.getDate() + 6);
-        const to = formatISODate(toDate);
-        cacheService.remove(`schedule_${from}_${to}`);
-        fetchWeekSchedule(currentMonday);
+        fetchWeekSchedule(currentMonday, true);
       } else {
-        const year = currentMonthDate.getFullYear();
-        const month = currentMonthDate.getMonth();
-        const from = formatISODate(new Date(year, month, 1));
-        const to = formatISODate(new Date(year, month + 1, 0));
-        cacheService.remove(`schedule_${from}_${to}`);
-        fetchMonthSchedule(currentMonthDate);
+        fetchMonthSchedule(currentMonthDate, true);
       }
     };
 
@@ -204,7 +213,7 @@ export const SchedulePage = () => {
       const curDate = new Date(year, month, day);
       if (curDate.getDay() !== 0) { // Skip Sunday
         const iso = formatISODate(curDate);
-        const hasLessons = scheduleData.some(d => d.title === iso && Array.isArray(d.data) && d.data.length > 0);
+        const hasLessons = scheduleData.some(d => d.title === iso && Array.isArray(d.data) && dayHasLessons(d));
         result.push({
           iso,
           dayNumber: day,
@@ -235,10 +244,21 @@ export const SchedulePage = () => {
     return result;
   }, [currentMonthDate, scheduleData, viewMode]);
 
-  // Week navigation
+  function dayHasLessons(d) {
+    return Array.isArray(d.data) && d.data.length > 0;
+  }
+
+  // Week navigation (synchronously updates state in the same batch render)
   const handlePrevWeek = () => {
     const prev = new Date(currentMonday);
     prev.setDate(prev.getDate() - 7);
+    const cached = scheduleService.getCachedWeek(prev);
+    if (cached !== null) {
+      setScheduleData(cached);
+      setIsLoading(false);
+    } else {
+      setIsLoading(true);
+    }
     setCurrentMonday(prev);
     setSelectedDateISO(formatISODate(prev));
   };
@@ -246,31 +266,95 @@ export const SchedulePage = () => {
   const handleNextWeek = () => {
     const next = new Date(currentMonday);
     next.setDate(next.getDate() + 7);
+    const cached = scheduleService.getCachedWeek(next);
+    if (cached !== null) {
+      setScheduleData(cached);
+      setIsLoading(false);
+    } else {
+      setIsLoading(true);
+    }
     setCurrentMonday(next);
     setSelectedDateISO(formatISODate(next));
   };
 
-  // Month navigation
+  // Month navigation (synchronously updates state in the same batch render)
   const handlePrevMonth = () => {
     const prev = new Date(currentMonthDate);
     prev.setMonth(prev.getMonth() - 1);
+    const year = prev.getFullYear();
+    const month = prev.getMonth();
+    const from = formatISODate(new Date(year, month, 1));
+    const to = formatISODate(new Date(year, month + 1, 0));
+    const cached = scheduleService.getCachedRange(from, to);
+    if (cached !== null) {
+      setScheduleData(cached);
+      setIsLoading(false);
+    } else {
+      setIsLoading(true);
+    }
     setCurrentMonthDate(prev);
-    setSelectedDateISO(formatISODate(prev));
+    setSelectedDateISO(from);
   };
 
   const handleNextMonth = () => {
     const next = new Date(currentMonthDate);
     next.setMonth(next.getMonth() + 1);
+    const year = next.getFullYear();
+    const month = next.getMonth();
+    const from = formatISODate(new Date(year, month, 1));
+    const to = formatISODate(new Date(year, month + 1, 0));
+    const cached = scheduleService.getCachedRange(from, to);
+    if (cached !== null) {
+      setScheduleData(cached);
+      setIsLoading(false);
+    } else {
+      setIsLoading(true);
+    }
     setCurrentMonthDate(next);
-    setSelectedDateISO(formatISODate(next));
+    setSelectedDateISO(from);
   };
 
   // Jump to Today
   const handleToday = () => {
     const now = new Date();
-    setCurrentMonday(getMondayOfWeek(now));
-    setCurrentMonthDate(new Date(now.getFullYear(), now.getMonth(), 1));
-    setSelectedDateISO(formatISODate(now));
+    const targetMonday = getMondayOfWeek(now);
+    const targetMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const targetISO = formatISODate(now);
+
+    const cached = viewMode === 'week'
+      ? scheduleService.getCachedWeek(targetMonday)
+      : scheduleService.getCachedRange(
+          formatISODate(targetMonth),
+          formatISODate(new Date(now.getFullYear(), now.getMonth() + 1, 0))
+        );
+
+    if (cached !== null) {
+      setScheduleData(cached);
+      setIsLoading(false);
+    }
+    setCurrentMonday(targetMonday);
+    setCurrentMonthDate(targetMonth);
+    setSelectedDateISO(targetISO);
+  };
+
+  // Toggle View Mode (seamless state switch)
+  const handleToggleViewMode = () => {
+    const targetMode = viewMode === 'week' ? 'month' : 'week';
+    let cached = null;
+    if (targetMode === 'week') {
+      cached = scheduleService.getCachedWeek(currentMonday);
+    } else {
+      const year = currentMonthDate.getFullYear();
+      const month = currentMonthDate.getMonth();
+      const from = formatISODate(new Date(year, month, 1));
+      const to = formatISODate(new Date(year, month + 1, 0));
+      cached = scheduleService.getCachedRange(from, to);
+    }
+    if (cached !== null) {
+      setScheduleData(cached);
+      setIsLoading(false);
+    }
+    setViewMode(targetMode);
   };
 
   // Date Strings
@@ -299,7 +383,7 @@ export const SchedulePage = () => {
           </p>
         </div>
 
-        {/* Row: [Сегодня]  [ < Дата-Дата / Месяц > ]  [ Месяц / Неделя ] - perfectly height-aligned */}
+        {/* Row: [Сегодня]  [ < Дата-Дата / Месяц > ]  [ Месяц / Неделя ] */}
         <div className="flex items-center space-x-2 shrink-0">
           <button
             onClick={handleToday}
@@ -331,7 +415,7 @@ export const SchedulePage = () => {
 
           {/* Single View Mode Toggle Button */}
           <button
-            onClick={() => setViewMode(prev => prev === 'week' ? 'month' : 'week')}
+            onClick={handleToggleViewMode}
             className={`h-10 px-3 rounded-xl border text-xs font-bold transition-all shrink-0 flex items-center space-x-1.5 shadow-sm ${
               viewMode === 'month'
                 ? 'bg-primary text-white border-primary shadow-md'
@@ -447,10 +531,21 @@ export const SchedulePage = () => {
           <div className="w-14 h-14 rounded-full bg-accent/10 dark:bg-[#1E6685]/30 mx-auto flex items-center justify-center text-accent dark:text-[#38BDF8] mb-3">
             <Icons.Calendar size={28} />
           </div>
-          <h3 className="text-base font-bold text-dark dark:text-white">В этот день занятий нет</h3>
-          <p className="text-xs text-textMuted dark:text-[#8E98A8] mt-1">
-            {isCollege ? 'На выбранную дату в системе не назначено пар.' : 'На выбранную дату в системе не назначено пар или отработок.'}
-          </p>
+          {isUnpublished ? (
+            <>
+              <h3 className="text-base font-bold text-dark dark:text-white">Расписание ещё не опубликовано</h3>
+              <p className="text-xs text-textMuted dark:text-[#8E98A8] mt-1">
+                Университет ещё не выложил пары на этот период. Он появится автоматически, как только его опубликуют.
+              </p>
+            </>
+          ) : (
+            <>
+              <h3 className="text-base font-bold text-dark dark:text-white">В этот день занятий нет</h3>
+              <p className="text-xs text-textMuted dark:text-[#8E98A8] mt-1">
+                {isCollege ? 'На выбранную дату в системе не назначено пар.' : 'На выбранную дату в системе не назначено пар или отработок.'}
+              </p>
+            </>
+          )}
         </Card>
       ) : (
         <div className="space-y-3 w-full min-w-0">
@@ -498,23 +593,28 @@ export const SchedulePage = () => {
                 )}
 
                 {/* Bottom row: Auditory & Teacher */}
-              {(lesson.auditory || lesson.teacher) && (
-                <div className="mt-3 pt-2.5 border-t border-border dark:border-[#2B3242] flex flex-wrap items-center justify-between gap-2 text-xs text-textMuted dark:text-[#8E98A8]">
-                  {lesson.auditory && (
-                    <span className="font-semibold text-dark dark:text-white">
-                      Аудитория: {lesson.auditory}
-                    </span>
-                  )}
-                  {lesson.teacher && (
-                    <span className="text-secondary dark:text-[#38BDF8] font-medium">
-                      {lesson.teacher}
-                    </span>
-                  )}
-                </div>
-              )}
-            </Card>
-          );
-        })}
+                {(lesson.auditory || lesson.teacher) && (
+                  <div className="mt-3 pt-2.5 border-t border-border dark:border-[#2B3242] flex flex-wrap items-center justify-between gap-2 text-xs text-textMuted dark:text-[#8E98A8]">
+                    {lesson.auditory && (
+                      <span className="font-semibold text-dark dark:text-white">
+                        Аудитория: {lesson.auditory}
+                      </span>
+                    )}
+                    {lesson.teacher && (
+                      <button
+                        type="button"
+                        onClick={() => navigate('/mail', { state: { composeTo: (lesson.teacher || '').split(',')[0].trim() } })}
+                        title="Написать преподавателю"
+                        className="text-secondary dark:text-[#38BDF8] font-medium hover:underline cursor-pointer text-left"
+                      >
+                        {lesson.teacher}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </Card>
+            );
+          })}
         </div>
       )}
     </div>

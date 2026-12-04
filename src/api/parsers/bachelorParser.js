@@ -6,10 +6,12 @@
  * - BARS point-rating system (0..100 score, Module 1, Module 2)
  * - Academic hours for absences (passes)
  * - Exam / Credit admission statuses (accessTotal)
+ * - Module admission statuses (access, isAdmitted, accessModule)
  * - Bulk details fetching with fallback per-discipline queue
  */
 
 import { runWithConcurrency } from "../utils/concurrency.js";
+import { evaluateModuleAdmission, evaluateDisciplineAdmission } from "../utils/admission.js";
 
 function normalizeDisciplineName(name) {
   if (!name) return "";
@@ -200,6 +202,7 @@ export async function parseBachelorProgress(
     let discGrades = [];
     let moduleScores = [];
     let rawModules = [];
+    let moduleResults = [];
     let access = true;
     let info = "";
 
@@ -215,14 +218,35 @@ export async function parseBachelorProgress(
       rawModules = Array.isArray(detail.modules) ? detail.modules : [];
 
       // Parse BARS Modules
-      rawModules.forEach((m) => {
+      rawModules.forEach((m, mIdx) => {
         const modScore = parseScore(m.mediumScore ?? m.score ?? m.points ?? m.ball);
-        const modName = (m.module || m.name || "БМ").toString().trim();
+        const modName = (m.module || m.name || `БМ ${mIdx + 1}`).toString().trim();
+
+        // Evaluate the university admission rule on the RAW module, before any
+        // mutation below (we then overwrite m.access/m.isAdmitted ourselves).
+        const admission = evaluateModuleAdmission(m);
+        if (!admission.moduleName) admission.moduleName = modName;
+
+        const modAccess = admission.admitted;
+
+        // Store module access status directly on module
+        m.access = modAccess;
+        m.isAdmitted = modAccess;
+        m.score = modScore;
+        m.admission = admission;
+        m.accessSource = admission.accessSource;
+        moduleResults.push(admission);
 
         moduleScores.push({
           name: modName,
           score: modScore,
-          displayScore: `${modScore} б.`
+          displayScore: `${modScore} б.`,
+          access: modAccess,
+          isAdmitted: modAccess,
+          accessSource: admission.accessSource,
+          admissionReason: admission.reasons.join("; "),
+          admission,
+          statusText: modAccess === true ? "Допуск" : modAccess === false ? "Нет допуска" : "В процессе"
         });
 
         if (modScore > 0) {
@@ -259,10 +283,12 @@ export async function parseBachelorProgress(
                 }
 
                 // Absences detection:
-                // 1. Explicitly marked missed: missed === 1
-                // 2. Or turnout === false on a past date with no positive grade
-                const isExplicitMissed = it.missed === 1 || it.missed === "1";
-                const isTurnoutAbsent = (it.turnout === false || it.turnout === "false") && isPast && grade === 0;
+                // 1. Explicitly marked missed: missed flag / missedBall
+                // 2. Or no turnout on a past date with no positive grade
+                const isExplicitMissed = it.missed === 1 || it.missed === "1" || it.missed === true ||
+                  (typeof it.missedBall === 'number' && it.missedBall > 0);
+                const turnoutAbsent = it.turnout === false || it.turnout === "false" || it.turnout === 0 || it.turnout === "0";
+                const isTurnoutAbsent = turnoutAbsent && isPast && grade === 0;
                 const isMissed = isExplicitMissed || isTurnoutAbsent;
 
                 if (isMissed) {
@@ -300,6 +326,11 @@ export async function parseBachelorProgress(
 
     const totalBars = moduleScores.reduce((sum, m) => sum + m.score, 0);
 
+    // Discipline-level admission summary over its modules.
+    const admission = moduleResults.length > 0
+      ? evaluateDisciplineAdmission({ modules: rawModules }, { disciplineAccess: access, moduleResults })
+      : { hasModules: false, modules: [], failedModules: [], needsRetake: false, admitted: null, allAdmitted: false, reasons: [], accessSource: 'computed' };
+
     return {
       id: d.guid || d.id || idx,
       name: discName,
@@ -313,7 +344,9 @@ export async function parseBachelorProgress(
       avgGrade,
       barsScore: totalBars > 0 ? totalBars.toFixed(2) : null,
       moduleScores,
-      modules: rawModules
+      modules: rawModules,
+      admission,
+      needsRetake: admission.needsRetake
     };
   });
 
@@ -330,17 +363,9 @@ export async function parseBachelorProgress(
     return 0;
   });
 
-  const explicitOnly = allMissedLessons.filter(m => m.isExplicit);
-  let finalMissedLessons = allMissedLessons;
-  if (officialPasses !== null && officialPasses !== undefined) {
-    if (explicitOnly.length > 0) {
-      finalMissedLessons = explicitOnly.length <= officialPasses ? explicitOnly : explicitOnly.slice(0, officialPasses);
-    } else {
-      finalMissedLessons = allMissedLessons.slice(0, officialPasses);
-    }
-  } else if (explicitOnly.length > 0) {
-    finalMissedLessons = explicitOnly;
-  }
+  // Every lesson that was not attended is a missed lesson; the official count
+  // reported by the LK is only used for the KPI total, never to truncate the list.
+  const finalMissedLessons = allMissedLessons;
 
   const overallGpa = allGrades.length > 0
     ? (allGrades.reduce((a, b) => a + b, 0) / allGrades.length).toFixed(2)

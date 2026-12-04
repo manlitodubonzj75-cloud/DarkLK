@@ -16,12 +16,39 @@ export const AppShell = () => {
   const location = useLocation();
   const isMailRoute = location.pathname.startsWith('/mail');
   const [legalModalTab, setLegalModalTab] = useState(null);
-  const [isRefreshing, setIsRefreshing] = useState(false);
   const [updateInfo, setUpdateInfo] = useState(null);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [showLegalGate, setShowLegalGate] = useState(() => {
     return !Boolean(localStorage.getItem("msal_legal_accepted_v1"));
   });
+
+  const isMailDomain = typeof window !== 'undefined' && window.location.hostname.includes('mail.msal.ru');
+  const isLkDomain = typeof window !== 'undefined' && window.location.hostname.includes('lk.msal.ru');
+
+  const handleCrossDomainNav = (e, to) => {
+    if (typeof window !== 'undefined' && window.__DARKMSAL_USERSCRIPT__) {
+      if (to === '/mail' && isLkDomain) {
+        e.preventDefault();
+        window.location.href = 'https://mail.msal.ru/owa/#/mail';
+        return true;
+      }
+      if (to !== '/mail' && isMailDomain) {
+        e.preventDefault();
+        const cleanPath = to.startsWith('/') ? to : `/${to}`;
+        window.location.href = `https://lk.msal.ru/#${cleanPath}`;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const handleLogoClick = () => {
+    if (typeof window !== 'undefined' && window.__DARKMSAL_USERSCRIPT__ && isMailDomain) {
+      window.location.href = 'https://lk.msal.ru/#/';
+      return;
+    }
+    navigate('/');
+  };
 
   // Mobile layout mode: 'bottombar' vs 'sidebar' (hides bottom nav completely, puts all navigation + actions into sidebar drawer)
   const [mobileLayoutMode, setMobileLayoutMode] = useState(() => {
@@ -352,19 +379,6 @@ export const AppShell = () => {
     ? ALL_NAV_ITEMS.filter(item => item.to !== '/consultations')
     : ALL_NAV_ITEMS;
 
-  const getInitials = (name = '') => {
-    if (!name || typeof name !== 'string') return '??';
-    const parts = name.trim().split(/\s+/);
-    if (parts.length >= 2 && parts[0] && parts[1]) {
-      return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
-    }
-    return name.slice(0, 2).toUpperCase();
-  };
-
-  const photoUrl = (typeof user?.photo === 'string' && user.photo.trim())
-    ? (user.photo.startsWith('http') ? user.photo : `https://lk.msal.ru:3443/${user.photo}`)
-    : null;
-
   const formatSyncTime = (timestamp) => {
     if (!timestamp) return 'недавно';
     const date = new Date(timestamp);
@@ -406,54 +420,20 @@ export const AppShell = () => {
     };
   }, []);
 
-  const handleManualRefresh = async () => {
-    if (isRefreshing) return;
-    setIsRefreshing(true);
-    window.dispatchEvent(new CustomEvent('app-pull-to-refresh'));
-    if (retrySync) {
-      try {
-        await retrySync();
-      } catch (_) {}
-    }
-    setTimeout(() => {
-      setIsRefreshing(false);
-    }, 850);
-  };
-
   return (
     <div className="flex h-full h-[100dvh] w-full bg-bg dark:bg-[#12151B] text-dark dark:text-white font-sans overflow-hidden">
       {/* DESKTOP SIDEBAR */}
       <aside className="hidden md:flex flex-col w-64 h-full bg-primary dark:bg-[#12151B] text-white border-r border-white/10 dark:border-[#212634] shadow-xl z-20 shrink-0">
         {/* Logo */}
-        <div className="p-5 pt-6 flex items-center space-x-3 border-b border-white/10 dark:border-[#212634]">
+        <div
+          onClick={handleLogoClick}
+          className="p-5 pt-6 flex items-center space-x-3 border-b border-white/10 dark:border-[#212634] cursor-pointer"
+        >
           <Logo size={42} className="shrink-0 ring-1 ring-white/20" />
           <div className="min-w-0">
             <h1 className="text-white font-black text-lg tracking-wide leading-tight">DarkMSAL</h1>
             <p className="text-[10px] text-white/70 dark:text-[#8E98A8] font-medium leading-tight truncate">для Альма Матер с любовью.</p>
           </div>
-        </div>
-
-        {/* User Profile Card */}
-        <div
-          onClick={() => navigate('/settings')}
-          className="p-4 mx-3 my-4 rounded-2xl bg-white/10 dark:bg-[#1F2430] border border-white/10 dark:border-[#283245] flex items-center space-x-3 cursor-pointer hover:bg-white/15 dark:hover:bg-[#257C9F] transition-all group"
-        >
-          {photoUrl ? (
-            <img src={photoUrl} alt="Avatar" className="w-12 h-12 rounded-full object-cover border-2 border-white/30 dark:border-[#283245] shadow-inner shrink-0 group-hover:scale-105 transition-transform" />
-          ) : (
-            <div className="w-12 h-12 rounded-full bg-accent dark:bg-[#22869A] flex items-center justify-center font-bold text-base text-white shadow-inner shrink-0 group-hover:scale-105 transition-transform">
-              {getInitials(user?.name)}
-            </div>
-          )}
-          <div className="min-w-0 flex-1">
-            <h3 className="text-sm font-bold text-white truncate group-hover:text-accent dark:group-hover:text-white transition-colors">
-              {user?.name || 'Студент'}
-            </h3>
-            <p className="text-xs text-white/70 dark:text-[#8E98A8] truncate mt-0.5">
-              {user?.group || 'Группа не указана'}
-            </p>
-          </div>
-          <Icons.ChevronRight size={16} className="text-white/40 group-hover:text-white group-hover:translate-x-0.5 transition-all shrink-0" />
         </div>
 
         {/* Navigation Links */}
@@ -463,6 +443,7 @@ export const AppShell = () => {
               key={item.to}
               to={item.to}
               end={item.to === '/'}
+              onClick={(e) => handleCrossDomainNav(e, item.to)}
               className={({ isActive }) =>
                 `flex items-center space-x-3 px-3.5 py-3 rounded-xl text-sm font-semibold transition-all ${
                   isActive
@@ -477,19 +458,6 @@ export const AppShell = () => {
           ))}
         </nav>
 
-        {/* Desktop Manual Refresh Button */}
-        <div className="px-3 py-2">
-          <button
-            onClick={handleManualRefresh}
-            disabled={isRefreshing}
-            className="w-full flex items-center justify-center space-x-2.5 px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 dark:bg-[#1E2430] dark:hover:bg-[#272F3F] text-white/90 text-xs font-semibold transition-all active:scale-95 border border-white/10 dark:border-[#283245] shadow-sm disabled:opacity-50"
-            title="Обновить данные расписания и оценок с сервера"
-          >
-            <Icons.Refresh size={16} className={`shrink-0 ${isRefreshing ? 'animate-spin text-accent dark:text-[#38BDF8]' : ''}`} />
-            <span>{isRefreshing ? 'Обновление данных...' : 'Обновить данные'}</span>
-          </button>
-        </div>
-
         {/* Legal & version sub-bar */}
         <div className="px-4 py-2 border-t border-white/5 dark:border-[#1E2330] flex items-center justify-between text-[10px] text-white/50 dark:text-[#8E98A8]">
           <button
@@ -498,7 +466,7 @@ export const AppShell = () => {
           >
             152-ФЗ / Безопасность
           </button>
-          <span>v1.0.0</span>
+          <span>v{updateService.getAppVersion()}</span>
         </div>
 
         {/* Theme Toggle & Logout */}
@@ -545,7 +513,10 @@ export const AppShell = () => {
           >
             {/* Drawer Header */}
             <div className="p-4 flex items-center justify-between border-b border-white/10 dark:border-[#212634]">
-              <div className="flex items-center space-x-2.5">
+              <div
+                onClick={handleLogoClick}
+                className="flex items-center space-x-2.5 cursor-pointer"
+              >
                 <Logo size={32} className="shrink-0" />
                 <span className="font-black text-base tracking-wide">DarkMSAL</span>
               </div>
@@ -555,28 +526,6 @@ export const AppShell = () => {
               >
                 <Icons.X size={20} />
               </button>
-            </div>
-
-            {/* User Profile in Drawer */}
-            <div
-              onClick={() => {
-                setIsMobileDrawerOpen(false);
-                navigate('/settings');
-              }}
-              className="p-3.5 mx-3 my-3 rounded-2xl bg-white/10 dark:bg-[#1F2430] border border-white/10 dark:border-[#283245] flex items-center space-x-3 cursor-pointer hover:bg-white/15 transition-all"
-            >
-              {photoUrl ? (
-                <img src={photoUrl} alt="Avatar" className="w-11 h-11 rounded-full object-cover border border-white/30 shrink-0" />
-              ) : (
-                <div className="w-11 h-11 rounded-full bg-accent dark:bg-[#22869A] flex items-center justify-center font-bold text-white text-sm shrink-0">
-                  {getInitials(user?.name)}
-                </div>
-              )}
-              <div className="min-w-0 flex-1">
-                <h3 className="text-sm font-bold text-white truncate">{user?.name || 'Студент'}</h3>
-                <p className="text-[11px] text-white/70 dark:text-[#8E98A8] truncate mt-0.5">{user?.group || 'МГЮА'}</p>
-              </div>
-              <Icons.ChevronRight size={16} className="text-white/40 shrink-0" />
             </div>
 
             {/* All Navigation Links inside Drawer */}
@@ -589,7 +538,10 @@ export const AppShell = () => {
                   key={item.to}
                   to={item.to}
                   end={item.to === '/'}
-                  onClick={() => setIsMobileDrawerOpen(false)}
+                  onClick={(e) => {
+                    setIsMobileDrawerOpen(false);
+                    handleCrossDomainNav(e, item.to);
+                  }}
                   className={({ isActive }) =>
                     `flex items-center space-x-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-all ${
                       isActive
@@ -617,15 +569,6 @@ export const AppShell = () => {
                   <span>{isDark ? 'Светлая тема' : 'Тёмная тема'}</span>
                 </div>
                 <span className="text-xs text-white/60 font-normal">{isDark ? 'Вкл' : 'Выкл'}</span>
-              </button>
-
-              <button
-                onClick={handleManualRefresh}
-                disabled={isRefreshing}
-                className="w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold bg-white/5 hover:bg-white/10 dark:bg-[#1E2430] dark:hover:bg-[#272F3F] text-white transition-all disabled:opacity-50 cursor-pointer"
-              >
-                <Icons.Refresh size={18} className={`shrink-0 ${isRefreshing ? 'animate-spin text-accent dark:text-[#38BDF8]' : ''}`} />
-                <span>{isRefreshing ? 'Синхронизация...' : 'Обновить данные'}</span>
               </button>
 
               <button
@@ -677,7 +620,7 @@ export const AppShell = () => {
               </button>
 
               <div
-                onClick={() => navigate('/')}
+                onClick={handleLogoClick}
                 className="flex items-center space-x-2 cursor-pointer"
               >
                 <Logo size={26} className="shrink-0" />
@@ -694,42 +637,27 @@ export const AppShell = () => {
                 </button>
                 <button
                   onClick={() => navigate('/settings')}
-                  className="p-1 rounded-full border border-accent dark:border-[#22869A] shrink-0"
+                  className="p-2 rounded-xl text-textMuted dark:text-[#8E98A8] hover:bg-bg dark:hover:bg-[#262D3D]"
                   title="Настройки"
                 >
-                  {photoUrl ? (
-                    <img src={photoUrl} alt="Avatar" className="w-6 h-6 rounded-full object-cover" />
-                  ) : (
-                    <div className="w-6 h-6 rounded-full bg-accent dark:bg-[#22869A] flex items-center justify-center font-bold text-white text-[10px]">
-                      {getInitials(user?.name)}
-                    </div>
-                  )}
+                  <Icons.Settings size={18} />
                 </button>
               </div>
             </div>
           ) : (
-            /* Standard Mode Header: User avatar + info, theme toggle and logout */
+            /* Standard Mode Header: User info, theme toggle and logout */
             <>
               <div
                 onClick={() => navigate('/settings')}
-                className="flex items-center space-x-3 cursor-pointer hover:opacity-85 transition-opacity"
+                className="min-w-0 cursor-pointer hover:opacity-85 transition-opacity"
                 title="Открыть профиль и настройки"
               >
-                {photoUrl ? (
-                  <img src={photoUrl} alt="Avatar" className="w-9 h-9 rounded-full object-cover border border-accent dark:border-[#22869A]" />
-                ) : (
-                  <div className="w-9 h-9 rounded-full bg-accent dark:bg-[#22869A] flex items-center justify-center font-bold text-white text-xs">
-                    {getInitials(user?.name)}
-                  </div>
-                )}
-                <div className="min-w-0">
-                  <h2 className="text-sm font-bold text-dark dark:text-white truncate">
-                    {user?.name || 'Студент'}
-                  </h2>
-                  <p className="text-[11px] text-textMuted dark:text-[#8E98A8] truncate">
-                    {user?.group || 'МГЮА'}
-                  </p>
-                </div>
+                <h2 className="text-sm font-bold text-dark dark:text-white truncate">
+                  {user?.name || 'Студент'}
+                </h2>
+                <p className="text-[11px] text-textMuted dark:text-[#8E98A8] truncate">
+                  {user?.group || 'МГЮА'}
+                </p>
               </div>
 
               <div className="flex items-center space-x-1">
@@ -797,6 +725,7 @@ export const AppShell = () => {
                 key={item.to}
                 to={item.to}
                 end={item.to === '/'}
+                onClick={(e) => handleCrossDomainNav(e, item.to)}
                 className={({ isActive }) =>
                   `flex flex-col items-center py-1 px-2 rounded-xl transition-all ${
                     isActive

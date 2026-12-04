@@ -125,6 +125,26 @@ export const cacheService = {
   },
 
   /**
+   * List all logical cache keys (without the internal prefix)
+   */
+  keys() {
+    const keys = new Set(memoryCache.keys());
+
+    if (typeof localStorage !== 'undefined') {
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const rawKey = localStorage.key(i);
+          if (rawKey && rawKey.startsWith(CACHE_PREFIX)) {
+            keys.add(rawKey.slice(CACHE_PREFIX.length));
+          }
+        }
+      } catch (_) {}
+    }
+
+    return Array.from(keys);
+  },
+
+  /**
    * Remove a cached item
    */
   remove(key) {
@@ -157,20 +177,23 @@ export const cacheService = {
   /**
    * Wrap an async API fetch call with stale-while-revalidate & offline fallback.
    * - If forced or TTL expired: tries network fetch.
-   * - When fresh data is received: ALWAYS saves to cache, replacing any stale copy.
+   * - When fresh data is received: saves to cache, replacing any stale copy.
+   * - With `allowEmpty: false` an empty array response is treated as a failed fetch:
+   *   previously cached non-empty data is kept instead of being wiped.
    * - If network fails (no internet, server 500, timeout): gracefully returns cached copy.
    *
    * @param {string} key Cache key
    * @param {Function} fetcherFn Async fetcher function
-   * @param {Object} options Options: { ttl?: number, forceRefresh?: boolean }
+   * @param {Object} options Options: { ttl?: number, forceRefresh?: boolean, allowEmpty?: boolean }
    */
   async withOfflineFallback(key, fetcherFn, options = {}) {
     const cached = this.get(key);
     const info = this.getInfo(key);
     const ttl = options.ttl || null;
+    const allowEmpty = options.allowEmpty ?? true;
 
     // Fast-path: if valid cache exists and is within TTL, return immediately without network
-    const isCachedValid = cached !== null && (!Array.isArray(cached) || cached.length > 0);
+    const isCachedValid = cached !== null && (allowEmpty || !Array.isArray(cached) || cached.length > 0);
     if (!options.forceRefresh && ttl && isCachedValid && info && info.ageMs < ttl) {
       return cached;
     }
@@ -178,6 +201,15 @@ export const cacheService = {
     try {
       // Attempt fresh fetch from server
       const freshData = await fetcherFn();
+
+      // An empty array is not "fresh data" when the caller says emptiness is suspicious:
+      // wiping known-good cached data would hide it for the whole TTL.
+      const isEmptyArray = Array.isArray(freshData) && freshData.length === 0;
+      const cachedHasData = Array.isArray(cached) ? cached.length > 0 : cached !== null;
+      if (isEmptyArray && !allowEmpty && cachedHasData) {
+        console.warn(`[Cache] Empty response for "${key}" ignored, keeping cached data.`);
+        return cached;
+      }
 
       // Whenever fresh data is received from server, immediately replace cache
       if (freshData !== null && freshData !== undefined) {

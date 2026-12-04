@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
-import { lkService, formatDisplayDate, parseLessonDate, isPastDate, cacheService } from '../../api';
+import { lkService, formatDisplayDate, parseLessonDate, isPastDate, cacheService, detectActiveSemester } from '../../api';
 import { Card } from '../../components/common/Card';
 import { Icons } from '../../components/common/Icons';
 import { LoadingSpinner } from '../../components/common/LoadingSpinner';
@@ -28,10 +28,11 @@ export const GradesPage = () => {
   const navigate = useNavigate();
 
   const getCachedProgress = () => {
-    const now = new Date();
-    const isAutumn = now.getMonth() >= 8 || now.getMonth() === 0;
-    const estCourse = Number(user?.course || 1);
-    const estSem = Number(user?.semester || (isAutumn ? (estCourse * 2 - 1) : (estCourse * 2)));
+    // The cached blob is keyed by the calendar-derived semester; reading it through
+    // `user.semester` used to hit the end-of-year bucket (e.g. c3_s6 in autumn).
+    const active = detectActiveSemester([], user);
+    const estCourse = Number(active.course || user?.course || 1);
+    const estSem = Number(active.semester || 1);
 
     return cacheService.get('progress_with_lessons_latest') ||
       cacheService.get(`progress_with_lessons_c${estCourse}_s${estSem}`) ||
@@ -39,12 +40,13 @@ export const GradesPage = () => {
   };
 
   const initialCached = getCachedProgress();
+  const activeSemesterInfo = useMemo(() => detectActiveSemester([], user), [user]);
 
   const [disciplines, setDisciplines] = useState(() => initialCached?.disciplines || []);
   const [expandedDiscipline, setExpandedDiscipline] = useState(null);
   const [currentSemesterInfo, setCurrentSemesterInfo] = useState(() => initialCached ? {
-    course: initialCached.activeCourse || Number(user?.course || 1),
-    semester: initialCached.activeSemester || Number(user?.semester || 1)
+    course: initialCached.activeCourse || activeSemesterInfo.course || Number(user?.course || 1),
+    semester: initialCached.activeSemester || activeSemesterInfo.semester || 1
   } : null);
   const [semesterSummary, setSemesterSummary] = useState(() => initialCached ? {
     avgScore: initialCached.gpa || '—',
@@ -122,8 +124,9 @@ export const GradesPage = () => {
     loadGradesData();
 
     const handlePull = () => {
-      const activeCourse = Number(user?.course || 1);
-      const activeSem = Number(user?.semester || 1);
+      const active = detectActiveSemester([], user);
+      const activeCourse = Number(active.course || user?.course || 1);
+      const activeSem = Number(active.semester || 1);
       cacheService.remove(`progress_with_lessons_c${activeCourse}_s${activeSem}`);
       cacheService.remove("progress_with_lessons_latest");
       cacheService.remove("progress_list");
@@ -247,7 +250,7 @@ export const GradesPage = () => {
             <Icons.Calendar size={26} />
           </div>
           <div>
-            <span className="text-xs font-medium text-textMuted dark:text-[#8E98A8]">{isCollege ? "Пропущено пар" : "Пропуски за семестр"}</span>
+            <span className="text-xs font-medium text-textMuted dark:text-[#8E98A8]">{isCollege ? "Пропущено пар за месяц" : "Пропуски за месяц"}</span>
             <p className={`text-2xl font-black ${
               semesterSummary.totalPasses > 0 ? 'text-amber-600 dark:text-[#E5983A]' : 'text-emerald-600 dark:text-[#34D399]'
             }`}>
@@ -282,7 +285,6 @@ export const GradesPage = () => {
             const isExpanded = expandedDiscipline === disc.name;
             const hasAccess = disc.access;
             const hasGrades = Array.isArray(disc.grades) && disc.grades.length > 0;
-            const hasModuleScores = Array.isArray(disc.moduleScores) && disc.moduleScores.length > 0;
 
             return (
               <Card
@@ -310,7 +312,7 @@ export const GradesPage = () => {
                     )}
                   </div>
 
-                  {/* Admission Status Tag & Score Badge */}
+                  {/* Overall Discipline Admission Status Tag & Score Badge */}
                   <div className="flex items-center space-x-2 shrink-0">
                     {hasAccess ? (
                       <span className="px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-[#142E25] dark:text-[#34D399] dark:border-[#1F543D]">
@@ -334,23 +336,12 @@ export const GradesPage = () => {
                   </div>
                 </div>
 
-                {/* BOTTOM ROW: QUICK-DISPLAY MODULE SCORES, COLLEGE LESSON STATS, GRADES & ABSENCES */}
-                {(hasModuleScores || hasGrades || disc.passes > 0 || (disc.flawGrape > 0 && !hasAccess) || disc.countPractice > 0) && (
+                {/* BOTTOM ROW: COLLEGE LESSON STATS, GRADES & ABSENCES */}
+                {(hasGrades || disc.passes > 0 || (disc.flawGrape > 0 && !hasAccess) || disc.countPractice > 0) && (
                   <div className="flex flex-wrap items-center gap-2 mt-3 pt-3 border-t border-border/80 dark:border-[#2B3242]/70">
-                    {/* Module Scores Pills (Bachelor) */}
-                    {hasModuleScores && disc.moduleScores.map((mod, mIdx) => (
-                      <div
-                        key={mIdx}
-                        className="flex items-center space-x-1.5 px-3 py-1 rounded-xl bg-bg dark:bg-[#181C26] border border-border dark:border-[#2B3242] text-xs"
-                      >
-                        <span className="font-semibold text-textMuted dark:text-[#8E98A8]">{mod.name}:</span>
-                        <span className="font-bold text-dark dark:text-white">{mod.score} б.</span>
-                      </div>
-                    ))}
-
                     {/* Non-zero Received Lesson Grades */}
                     {hasGrades && (
-                      <div className="flex items-center space-x-1.5 ml-1">
+                      <div className="flex items-center space-x-1.5">
                         <span className="text-xs font-bold text-textMuted dark:text-[#8E98A8]">Оценки:</span>
                         <div className="flex flex-wrap gap-1">
                           {disc.grades.map((g, gIdx) => (
@@ -470,49 +461,57 @@ export const GradesPage = () => {
                   </div>
                 )}
 
-                {/* Expanded Detailed View for Bachelor (Themes, Modules, Seminar Ball) */}
+                {/* Expanded Detailed View for Bachelor (Themes, Modules with Admission Status, Seminar Ball) */}
                 {isExpanded && Array.isArray(disc.modules) && disc.modules.length > 0 && (
                   <div className="mt-4 pt-4 border-t border-border/80 dark:border-[#2B3242] space-y-3 animate-in fade-in duration-150">
                     <h4 className="text-xs font-bold uppercase tracking-wider text-textMuted dark:text-[#8E98A8]">
                       Подробности по модулям и занятиям
                     </h4>
-                    {disc.modules.map((mod, mIdx) => (
-                      <div key={mIdx} className="p-3.5 bg-bg dark:bg-[#181C26] rounded-xl border border-border dark:border-[#2B3242] space-y-2.5">
-                        <div className="flex justify-between items-center text-xs font-bold">
-                          <span className="text-dark dark:text-white">{mod.module || `Модуль ${mIdx + 1}`}</span>
-                          <span className="text-secondary dark:text-[#38BDF8]">{mod.mediumScore || 0} баллов</span>
-                        </div>
-                        {Array.isArray(mod.themes) && mod.themes.map((theme, tIdx) => (
-                          <div key={tIdx} className="text-xs pl-2.5 border-l-2 border-border/80 dark:border-[#2B3242] space-y-1.5">
-                            <p className="font-medium text-dark dark:text-white leading-tight">{theme.theme}</p>
-                            {Array.isArray(theme.items) && theme.items.map((item, itIdx) => {
-                              const validDate = formatDisplayDate(item.date);
-                              const isMissed = item.missed === 1 || item.missed === '1' || item.turnout === false || item.turnout === 'false';
-                              const ball = item.ball;
-
-                              return (
-                                <div key={itIdx} className="flex justify-between items-center text-[11px] text-textMuted dark:text-[#8E98A8] pt-0.5">
-                                  <span>{validDate ? validDate : 'Семинар'}</span>
-                                  <div>
-                                    {isMissed ? (
-                                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/15 text-amber-600 dark:text-[#E5983A] border border-amber-500/30">
-                                        Пропуск
-                                      </span>
-                                    ) : ball > 0 ? (
-                                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${getGradeStyle(ball)}`}>
-                                        {ball} б.
-                                      </span>
-                                    ) : (
-                                      <span className="text-textMuted dark:text-[#8E98A8]">—</span>
-                                    )}
-                                  </div>
-                                </div>
-                              );
-                            })}
+                    {disc.modules.map((mod, mIdx) => {
+                      const modScore = mod.mediumScore ?? mod.score ?? mod.points ?? mod.ball ?? 0;
+                      return (
+                        <div key={mIdx} className="p-3.5 bg-bg dark:bg-[#181C26] rounded-xl border border-border dark:border-[#2B3242] space-y-2.5">
+                          <div className="flex flex-wrap justify-between items-center text-xs font-bold gap-2">
+                            <span className="text-dark dark:text-white font-bold text-sm">
+                              {mod.module || mod.name || `Модуль ${mIdx + 1}`}
+                            </span>
+                            <span className="text-secondary dark:text-[#38BDF8] text-sm font-bold">
+                              {modScore} баллов
+                            </span>
                           </div>
-                        ))}
-                      </div>
-                    ))}
+
+                          {Array.isArray(mod.themes) && mod.themes.map((theme, tIdx) => (
+                            <div key={tIdx} className="text-xs pl-2.5 border-l-2 border-border/80 dark:border-[#2B3242] space-y-1.5">
+                              <p className="font-medium text-dark dark:text-white leading-tight">{theme.theme}</p>
+                              {Array.isArray(theme.items) && theme.items.map((item, itIdx) => {
+                                const validDate = formatDisplayDate(item.date);
+                                const isMissed = item.missed === 1 || item.missed === '1' || item.turnout === false || item.turnout === 'false';
+                                const ball = item.ball;
+
+                                return (
+                                  <div key={itIdx} className="flex justify-between items-center text-[11px] text-textMuted dark:text-[#8E98A8] pt-0.5">
+                                    <span>{validDate ? validDate : 'Семинар'}</span>
+                                    <div>
+                                      {isMissed ? (
+                                        <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/15 text-amber-600 dark:text-[#E5983A] border border-amber-500/30">
+                                          Пропуск
+                                        </span>
+                                      ) : ball > 0 ? (
+                                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${getGradeStyle(ball)}`}>
+                                          {ball} б.
+                                        </span>
+                                      ) : (
+                                        <span className="text-textMuted dark:text-[#8E98A8]">—</span>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
 

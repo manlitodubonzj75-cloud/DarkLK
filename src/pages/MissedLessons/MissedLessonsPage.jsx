@@ -4,6 +4,7 @@ import * as Icons from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { lkService, cacheService, formatDisplayDate, parseLessonDate } from '../../api';
 import { LoadingSpinner } from '../../components/common/LoadingSpinner';
+import { resolveMissedLessons } from '../../api/utils/missedLessons';
 
 function getMonthKey(date) {
   if (!date) return 'unknown';
@@ -31,24 +32,11 @@ export const MissedLessonsPage = () => {
   const [isLoading, setIsLoading] = useState(false);
 
   const getCachedStats = useCallback(() => {
-    const cachedStudentInfo = cacheService.get('student_info');
     const cachedProgress = cacheService.get('progress_with_lessons_latest');
+    const missedLessons = resolveMissedLessons(cachedProgress);
 
-    const officialPasses = (cachedStudentInfo?.passes !== undefined && cachedStudentInfo?.passes !== null && !isNaN(Number(cachedStudentInfo.passes)))
-      ? Number(cachedStudentInfo.passes)
-      : (user?.passes !== undefined && user?.passes !== null && !isNaN(Number(user.passes)) ? Number(user.passes) : cachedProgress?.officialPasses);
-
-    const passesVal = officialPasses !== undefined && officialPasses !== null
-      ? Number(officialPasses)
-      : (cachedProgress?.passes ?? 0);
-
-    const missedLessons = Array.isArray(cachedProgress?.missedLessons) ? cachedProgress.missedLessons : [];
-
-    return {
-      passes: passesVal,
-      missedLessons
-    };
-  }, [user]);
+    return { missedLessons };
+  }, []);
 
   const [stats, setStats] = useState(() => getCachedStats());
 
@@ -78,18 +66,18 @@ export const MissedLessonsPage = () => {
     return () => window.removeEventListener('msal-progress-updated', handleProgressUpdate);
   }, [refreshData, getCachedStats, stats.missedLessons.length]);
 
-  const displayedCount = Number(stats.passes ?? 0);
-
-  // Align displayed lessons strictly with displayed passes count
+  // Every lesson that was not attended is a missed lesson. No alignment with the
+  // official passes counter: it lags behind the journal and used to hide entries.
   const displayedLessons = useMemo(() => {
     const raw = Array.isArray(stats.missedLessons) ? stats.missedLessons : [];
-    if (displayedCount === 0) return [];
-    if (raw.length <= displayedCount) return raw;
-    const explicit = raw.filter((m) => m.isExplicit);
-    if (explicit.length === displayedCount) return explicit;
-    if (explicit.length > displayedCount) return explicit.slice(0, displayedCount);
-    return raw.slice(0, displayedCount);
-  }, [stats.missedLessons, displayedCount]);
+    return raw.slice().sort((a, b) => {
+      const da = parseLessonDate(a.date);
+      const db = parseLessonDate(b.date);
+      if (!da) return 1;
+      if (!db) return -1;
+      return db.getTime() - da.getTime();
+    });
+  }, [stats.missedLessons]);
 
   // Group missed lessons by month
   const { monthGroups, availableMonths } = useMemo(() => {
@@ -141,9 +129,14 @@ export const MissedLessonsPage = () => {
     };
   }, [displayedLessons]);
 
-  const filteredGroups = selectedMonth === 'all'
+  // A month selected before a refresh may no longer exist: fall back to "all".
+  const activeMonth = selectedMonth !== 'all' && availableMonths.some((m) => m.key === selectedMonth)
+    ? selectedMonth
+    : 'all';
+
+  const filteredGroups = activeMonth === 'all'
     ? monthGroups
-    : monthGroups.filter((g) => g.key === selectedMonth);
+    : monthGroups.filter((g) => g.key === activeMonth);
 
   const formatPassesWord = (num) => {
     const n = Math.abs(num) % 100;
@@ -178,7 +171,7 @@ export const MissedLessonsPage = () => {
                 Пропущенные занятия
               </h1>
               <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-500/10 text-rose-500 border border-rose-500/20 shrink-0">
-                {displayedCount} {formatPassesWord(displayedCount)}
+                {displayedLessons.length} {formatPassesWord(displayedLessons.length)}
               </span>
             </div>
             <p className="text-xs text-textMuted dark:text-[#8E98A8] truncate mt-0.5">
@@ -204,7 +197,7 @@ export const MissedLessonsPage = () => {
           <button
             onClick={() => setSelectedMonth('all')}
             className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer ${
-              selectedMonth === 'all'
+              activeMonth === 'all'
                 ? 'bg-primary dark:bg-[#4E80EE] text-white shadow-xs'
                 : 'bg-surface dark:bg-[#1C2433] text-textMuted dark:text-[#8E98A8] hover:text-text border border-border/40 dark:border-[#283245]'
             }`}
@@ -216,7 +209,7 @@ export const MissedLessonsPage = () => {
               key={m.key}
               onClick={() => setSelectedMonth(m.key)}
               className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer ${
-                selectedMonth === m.key
+                activeMonth === m.key
                   ? 'bg-primary dark:bg-[#4E80EE] text-white shadow-xs'
                   : 'bg-surface dark:bg-[#1C2433] text-textMuted dark:text-[#8E98A8] hover:text-text border border-border/40 dark:border-[#283245]'
               }`}

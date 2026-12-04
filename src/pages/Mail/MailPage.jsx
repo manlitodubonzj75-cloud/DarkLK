@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { mailService, cacheService } from '../../api';
@@ -9,6 +10,8 @@ import * as Icons from 'lucide-react';
 export const MailPage = () => {
   const { user } = useAuth();
   const { isDark } = useTheme();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   // Auth & Connection State
   const [isMailAuth, setIsMailAuth] = useState(false);
@@ -99,6 +102,26 @@ export const MailPage = () => {
     setShowRecipientDropdown(false);
     setRecipientSuggestions([]);
   };
+
+  // A teacher tapped in the schedule lands here with the name to prefill.
+  const [pendingComposeTo, setPendingComposeTo] = useState(null);
+
+  useEffect(() => {
+    const prefill = location.state?.composeTo;
+    if (prefill) {
+      setPendingComposeTo(prefill);
+      // Clear the router state so a refresh does not reopen the composer.
+      navigate(location.pathname, { replace: true });
+    }
+  }, [location.state, location.pathname, navigate]);
+
+  // Open the composer only once the mail session is known to be authenticated.
+  useEffect(() => {
+    if (!pendingComposeTo || !isMailAuth) return;
+    setShowComposeModal(true);
+    handleRecipientInputChange(pendingComposeTo);
+    setPendingComposeTo(null);
+  }, [pendingComposeTo, isMailAuth]);
 
   // Close dropdown on click outside
   useEffect(() => {
@@ -954,13 +977,15 @@ export const MailPage = () => {
                               <span className="text-xs sm:text-sm font-bold text-gray-900 dark:text-white truncate">
                                 {rec.displayName}
                               </span>
-                              <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
-                                rec.isTeacher
-                                  ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20'
-                                  : 'bg-primary/10 text-primary dark:text-sky-400 border border-primary/20'
-                              }`}>
-                                {rec.isTeacher ? 'Преподаватель' : 'Студент'}
-                              </span>
+                              {!rec.isStaff && (
+                                <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                                  rec.isTeacher
+                                    ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20'
+                                    : 'bg-primary/10 text-primary dark:text-sky-400 border border-primary/20'
+                                }`}>
+                                  {rec.isTeacher ? 'Преподаватель' : 'Студент'}
+                                </span>
+                              )}
                             </div>
                             <div className="text-[11px] text-gray-500 dark:text-gray-400 truncate mt-0.5 font-mono">
                               {rec.email}

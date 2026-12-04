@@ -13,9 +13,13 @@ export const gradesService = {
    */
   async getProgress(course = null, semester = null, options = {}) {
     const user = cryptoStorage.getUser();
+    // An explicit course/semester always wins; otherwise the calendar decides, not the
+    // profile (1C reports the end-of-year semester, which is the wrong default).
+    const activeCourse = course || user?.course || null;
     const activeInfo = detectActiveSemester([], user);
-    const activeCourse = course || user?.course || activeInfo.course;
-    const activeSem = semester || (course ? (activeInfo.isAutumn ? course * 2 - 1 : course * 2) : (user?.semester || activeInfo.semester));
+    const activeSem = semester || (activeCourse
+      ? (activeInfo.isAutumn ? activeCourse * 2 - 1 : activeCourse * 2)
+      : activeInfo.semester);
 
     let query = '';
     if (activeCourse && activeSem) {

@@ -18,9 +18,12 @@ export { studentService } from './services/studentService';
  */
 export const lkService = {
   // Schedule
+  getSchedule: (...args) => scheduleService.getScheduleWeek(...args),
   getScheduleRange: (...args) => scheduleService.getScheduleRange(...args),
   getScheduleWeek: (...args) => scheduleService.getScheduleWeek(...args),
   getScheduleMonth: (...args) => scheduleService.getScheduleRange(...args),
+  getCachedWeek: (...args) => scheduleService.getCachedWeek(...args),
+  getCachedRange: (...args) => scheduleService.getCachedRange(...args),
   mergeScheduleWithConsultations: (...args) => scheduleService.mergeScheduleWithConsultations(...args),
   extractTodayLessons: (...args) => scheduleService.extractTodayLessons(...args),
 

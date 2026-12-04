@@ -2,8 +2,9 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import * as Icons from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { lkService, formatISODate, formatDisplayDate, formatLessonTime, getLessonTopic, getMondayOfWeek, detectActiveSemester } from '../../api';
+import { lkService, scheduleService, formatISODate, formatDisplayDate, formatLessonTime, getLessonTopic, getMondayOfWeek, parseLessonDate } from '../../api';
 import { cacheService } from '../../api';
+import { resolveMissedLessons } from '../../api/utils/missedLessons';
 
 
 function getGreeting(date = new Date()) {
@@ -24,7 +25,7 @@ function getFirstName(fullName = '') {
 }
 
 function extractTodayLessons(weekData, todayISO) {
-  if (!Array.isArray(weekData) || weekData.length === 0) return null;
+  if (!Array.isArray(weekData)) return null;
   const todayItem = weekData.find(day => {
     const title = day.title || day.date;
     if (!title) return false;
@@ -40,26 +41,17 @@ export const DashboardPage = () => {
   const now = new Date();
   const todayISO = formatISODate(now);
   const monday = getMondayOfWeek(now);
-  const mondayISO = formatISODate(monday);
-  const sunday = new Date(monday);
-  sunday.setDate(monday.getDate() + 6);
-  const sundayISO = formatISODate(sunday);
-  const scheduleCacheKey = `schedule_${mondayISO}_${sundayISO}`;
-
-  const currentSemester = useMemo(() => {
-    return detectActiveSemester([], user).semester;
-  }, [user]);
 
   // 1. Synchronous Instant State Initialization from Encrypted Cache
   const [scheduleToday, setScheduleToday] = useState(() => {
-    const cachedWeek = cacheService.get(scheduleCacheKey);
+    const cachedWeek = scheduleService.getCachedWeek(monday);
     const lessons = extractTodayLessons(cachedWeek, todayISO);
     return lessons !== null ? lessons : [];
   });
 
   const [isScheduleLoading, setIsScheduleLoading] = useState(() => {
-    const cachedWeek = cacheService.get(scheduleCacheKey);
-    return !Array.isArray(cachedWeek) || cachedWeek.length === 0;
+    const cachedWeek = scheduleService.getCachedWeek(monday);
+    return !Array.isArray(cachedWeek);
   });
 
   const [progressData, setProgressData] = useState(() => {
@@ -97,18 +89,38 @@ export const DashboardPage = () => {
       ? Number(officialPasses)
       : (cachedProgress?.passes ?? 0);
 
-    const missedLessons = Array.isArray(cachedProgress?.missedLessons) ? cachedProgress.missedLessons : [];
+    const missedLessons = resolveMissedLessons(cachedProgress);
     const calculatedPasses = cachedProgress?.calculatedPasses ?? missedLessons.length;
+
+    // The journal list is the source of truth: the official counter lags behind it.
+    const passesDisplay = missedLessons.length > passesVal ? missedLessons.length : passesVal;
 
     return {
       rating: ratingVal,
-      passes: passesVal,
+      passes: passesDisplay,
       officialPasses: officialPasses ?? passesVal,
       calculatedPasses,
       missedLessons,
       loading: !cachedStudentInfo && !cachedProgress
     };
   });
+
+  // The dashboard block speaks about the current month only: the journal list holds
+  // the whole semester, and that number is not what the student cares about now.
+  const currentMonthLabel = useMemo(
+    () => now.toLocaleDateString('ru-RU', { month: 'long' }),
+    [now.getMonth(), now.getFullYear()]
+  );
+
+  const currentMonthMisses = useMemo(() => {
+    const list = Array.isArray(stats.missedLessons) ? stats.missedLessons : [];
+    const year = now.getFullYear();
+    const month = now.getMonth();
+    return list.filter((lesson) => {
+      const d = parseLessonDate(lesson?.date);
+      return d && d.getFullYear() === year && d.getMonth() === month;
+    }).length;
+  }, [stats.missedLessons, now.getFullYear(), now.getMonth()]);
 
   
 
@@ -118,329 +130,257 @@ export const DashboardPage = () => {
 
     async function fetchSchedule(forceRefresh = false) {
       try {
-        const weekSchedule = await lkService.getScheduleWeek(monday, { forceRefresh, ttl: 300000 });
-        if (!isMounted) return;
-        const lessons = extractTodayLessons(weekSchedule, todayISO);
-        if (lessons !== null) {
-          setScheduleToday(lessons);
+        const week = await lkService.getScheduleWeek(monday, { forceRefresh });
+        if (isMounted && Array.isArray(week)) {
+          const todayItems = extractTodayLessons(week, todayISO);
+          if (todayItems !== null) {
+            setScheduleToday(todayItems);
+          }
         }
       } catch (err) {
-        console.warn('[Dashboard] Schedule load warning:', err.message);
-        if (!isMounted) return;
-        const cachedWeek = cacheService.get(scheduleCacheKey);
-        const lessons = extractTodayLessons(cachedWeek, todayISO);
-        if (lessons !== null) {
-          setScheduleToday(lessons);
-        }
+        console.warn('[DashboardPage] Schedule fetch failed, using cache:', err.message);
       } finally {
         if (isMounted) setIsScheduleLoading(false);
       }
     }
 
-    async function fetchOtherData(forceRefresh = false) {
-      const fetchOpts = { forceRefresh, ttl: 300000 };
+    async function fetchStats(forceRefresh = false) {
       try {
-        const [progressInfo, studentInfoResp] = await Promise.allSettled([
-          lkService.getProgressWithLessons(user, fetchOpts),
-          !isCollege ? lkService.getStudentInfo(fetchOpts) : Promise.resolve({})
-        ]);
+        const studentInfo = await lkService.getStudentInfo(forceRefresh);
+        if (isMounted && studentInfo) {
+          const passesNumber = (studentInfo.passes !== undefined && studentInfo.passes !== null && !isNaN(Number(studentInfo.passes)))
+            ? Number(studentInfo.passes)
+            : (studentInfo.passes ?? 0);
 
-        if (!isMounted) return;
-
-        // Process rating/GPA and absences
-        const studentInfo = studentInfoResp.status === 'fulfilled' ? studentInfoResp.value : null;
-        const progressVal = progressInfo.status === 'fulfilled' ? progressInfo.value : null;
-        let ratingVal = studentInfo?.reting ?? studentInfo?.rating ?? progressVal?.studentInfo?.reting ?? progressVal?.rating;
-        if ((ratingVal === undefined || ratingVal === null || ratingVal === '—') && progressVal?.gpa && progressVal.gpa !== '—') {
-          ratingVal = progressVal.gpa;
+          setStats(prev => {
+            // The journal is the source of truth: the official counter lags behind
+            // it, so never let a refresh lower the displayed number of misses.
+            const journalPasses = Array.isArray(prev.missedLessons) ? prev.missedLessons.length : 0;
+            return {
+              ...prev,
+              passes: journalPasses > passesNumber ? journalPasses : passesNumber,
+              officialPasses: passesNumber,
+              rating: studentInfo.reting ?? studentInfo.rating ?? prev.rating,
+              loading: false
+            };
+          });
         }
-        if (!ratingVal) ratingVal = '—';
-
-        // Official count from studentInfo takes precedence by default
-        const officialPasses = (studentInfo?.passes !== undefined && studentInfo?.passes !== null && !isNaN(Number(studentInfo.passes)))
-          ? Number(studentInfo.passes)
-          : (user?.passes !== undefined && user?.passes !== null && !isNaN(Number(user.passes)) ? Number(user.passes) : progressVal?.officialPasses);
-
-        const passesVal = officialPasses !== undefined && officialPasses !== null
-          ? Number(officialPasses)
-          : (progressVal?.passes ?? prev.passes ?? 0);
-
-        const missedLessons = Array.isArray(progressVal?.missedLessons) ? progressVal.missedLessons : [];
-        const calculatedPasses = progressVal?.calculatedPasses ?? (missedLessons.length > 0 ? missedLessons.length : 0);
-
-        setStats(prev => ({
-          rating: ratingVal || prev.rating || '—',
-          passes: passesVal ?? prev.passes ?? 0,
-          officialPasses: officialPasses ?? prev.officialPasses ?? passesVal,
-          calculatedPasses: calculatedPasses || prev.calculatedPasses || missedLessons.length,
-          missedLessons: missedLessons.length > 0 ? missedLessons : (prev.missedLessons || []),
-          loading: false
-        }));
       } catch (err) {
-        console.warn('Dashboard secondary data warning:', err);
+        console.warn('[DashboardPage] StudentInfo fetch failed:', err.message);
       }
     }
 
-    function loadDashboardData(forceRefresh = false) {
-      fetchSchedule(forceRefresh);
-      fetchOtherData(forceRefresh);
-    }
-
-    loadDashboardData(false);
-
-    const handlePull = () => {
-      loadDashboardData(true);
-    };
-
-    window.addEventListener('app-pull-to-refresh', handlePull);
+    fetchSchedule();
+    fetchStats();
 
     return () => {
       isMounted = false;
-      window.removeEventListener('app-pull-to-refresh', handlePull);
     };
-  }, [user, isCollege, monday, scheduleCacheKey, todayISO]);
+  }, [monday, todayISO]);
 
-  const QUICK_ACTIONS = isCollege
-    ? [
-        { title: 'Расписание', icon: Icons.Calendar, path: '/schedule', color: 'text-primary dark:text-[#4E80EE] bg-primary/10 dark:bg-[#4E80EE]/10' },
-        { title: 'Успеваемость', icon: Icons.Award, path: '/grades', color: 'text-secondary dark:text-emerald-400 bg-secondary/10 dark:bg-emerald-400/10' },
-        { title: 'Зачётка', icon: Icons.BookOpen, path: '/recordbook', color: 'text-accent dark:text-cyan-400 bg-accent/10 dark:bg-cyan-400/10' },
-        { title: 'Почта', icon: Icons.Mail, path: '/mail', color: 'text-sky-500 dark:text-sky-400 bg-sky-500/10 dark:bg-sky-400/10' },
-        { title: 'Группа', icon: Icons.Users, path: '/groupmates', color: 'text-violet-500 dark:text-violet-400 bg-violet-500/10 dark:bg-violet-400/10' }
-      ]
-    : [
-        { title: 'Расписание', icon: Icons.Calendar, path: '/schedule', color: 'text-primary dark:text-[#4E80EE] bg-primary/10 dark:bg-[#4E80EE]/10' },
-        { title: 'Успеваемость', icon: Icons.Award, path: '/grades', color: 'text-secondary dark:text-emerald-400 bg-secondary/10 dark:bg-emerald-400/10' },
-        { title: 'Зачётка', icon: Icons.BookOpen, path: '/recordbook', color: 'text-accent dark:text-cyan-400 bg-accent/10 dark:bg-cyan-400/10' },
-        { title: 'Почта', icon: Icons.Mail, path: '/mail', color: 'text-sky-500 dark:text-sky-400 bg-sky-500/10 dark:bg-sky-400/10' },
-        { title: 'Консультации', icon: Icons.HelpCircle, path: '/consultations', color: 'text-amber-500 dark:text-amber-400 bg-amber-500/10 dark:bg-amber-400/10' },
-        { title: 'Группа', icon: Icons.Users, path: '/groupmates', color: 'text-violet-500 dark:text-violet-400 bg-violet-500/10 dark:bg-violet-400/10' }
-      ];
-
-  const handleOpenLink = (url) => {
-    try {
-      if (window.Capacitor?.isNativePlatform?.()) {
-        window.open(url, '_system');
-      } else {
-        window.open(url, '_blank', 'noopener,noreferrer');
+  // Handle pull-to-refresh
+  useEffect(() => {
+    const handlePullRefresh = () => {
+      if (typeof window !== 'undefined') {
+        lkService.getScheduleWeek(monday, { forceRefresh: true }).then(week => {
+          if (Array.isArray(week)) {
+            const todayItems = extractTodayLessons(week, todayISO);
+            if (todayItems !== null) setScheduleToday(todayItems);
+          }
+        }).catch(() => {});
       }
-    } catch (_) {
-      window.location.href = url;
-    }
-  };
+    };
+    window.addEventListener('app-pull-to-refresh', handlePullRefresh);
+    return () => window.removeEventListener('app-pull-to-refresh', handlePullRefresh);
+  }, [monday, todayISO]);
 
   return (
-    <div className="space-y-6">
-      {/* Student Welcome Banner */}
-      <div className="bg-gradient-to-r from-primary to-accent dark:from-[#1E6685] dark:to-[#0F2A38] rounded-2xl p-6 text-white shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <p className="text-sm sm:text-base font-medium text-white/90">
+    <div className="space-y-6 pb-12 w-full min-w-0">
+      {/* 1. Header with Greeting */}
+      <div className="flex items-center justify-between gap-3 w-full min-w-0">
+        <div className="min-w-0">
+          <p className="text-xs font-bold uppercase tracking-wider text-textMuted dark:text-[#8E98A8]">
             {getGreeting(now)},
           </p>
-          <h1 className="text-2xl sm:text-3xl font-bold mt-0.5">
+          <h1 className="text-xl sm:text-2xl font-black text-dark dark:text-white truncate mt-0.5">
             {getFirstName(user?.name)}
           </h1>
         </div>
-        <div className="text-left sm:text-right border-t sm:border-t-0 border-white/20 pt-3 sm:pt-0">
-          <p className="text-xs text-white/80">Сегодня</p>
-          <p className="text-sm font-semibold capitalize">
-            {now.toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' })}
-          </p>
+        <div className="flex items-center space-x-2 shrink-0">
+          <div className="h-10 w-10 sm:h-11 sm:w-11 rounded-2xl bg-gradient-to-tr from-primary to-accent dark:from-[#1E6685] dark:to-[#38BDF8] flex items-center justify-center text-white font-black text-base shadow-sm">
+            {user?.name ? user.name.charAt(0).toUpperCase() : 'С'}
+          </div>
         </div>
       </div>
 
-      {/* Metrics Row */}
-      <section aria-label="Учебная сводка">
-        <div className={`grid ${isCollege ? 'grid-cols-3' : 'grid-cols-4'} gap-3`}>
-          <div className="bg-surface dark:bg-[#1C2433] p-4 rounded-xl border border-border/40 dark:border-[#283245]/60 flex flex-col justify-between">
-            <span className="text-xs text-textMuted dark:text-[#8E98A8]">Курс</span>
-            <span className="text-2xl font-bold text-text dark:text-[#F1F5F9] mt-1 text-center">
-              {user?.course || '1'}
+      {/* 2. Primary KPI Metric Cards (2 Columns: Rating & Passes) */}
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 w-full min-w-0">
+        {/* Rating Card */}
+        <div
+          onClick={() => navigate('/grades')}
+          className="group relative overflow-hidden rounded-2xl p-4 sm:p-5 bg-card dark:bg-[#1A1F2C] border border-border dark:border-[#2B3242] shadow-sm hover:shadow-md hover:border-accent dark:hover:border-[#38BDF8] transition-all cursor-pointer flex flex-col justify-between min-h-[110px] sm:min-h-[125px]"
+        >
+          <div className="flex items-center justify-between text-textMuted dark:text-[#8E98A8]">
+            <span className="text-[11px] sm:text-xs font-bold tracking-wide uppercase">Рейтинг</span>
+            <div className="p-1.5 rounded-lg bg-bg dark:bg-[#12151B] text-primary dark:text-[#38BDF8] group-hover:scale-110 transition-transform">
+              <Icons.Award size={16} />
+            </div>
+          </div>
+          <div className="mt-2 flex items-baseline justify-between">
+            <span className="text-2xl sm:text-3xl font-black text-dark dark:text-white tracking-tight">
+              {stats.rating}
+            </span>
+            <span className="text-[10px] sm:text-xs font-bold text-accent dark:text-[#38BDF8] flex items-center">
+              Баллы <Icons.ChevronRight size={12} className="ml-0.5" />
             </span>
           </div>
-          {!isCollege && (
-            <div className="bg-surface dark:bg-[#1C2433] p-4 rounded-xl border border-border/40 dark:border-[#283245]/60 flex flex-col justify-between">
-              <span className="text-xs text-textMuted dark:text-[#8E98A8]">Семестр</span>
-              <span className="text-2xl font-bold text-text dark:text-[#F1F5F9] mt-1 text-center">
-                {currentSemester || '1'}
-              </span>
-            </div>
-          )}
-          <div className="bg-surface dark:bg-[#1C2433] p-4 rounded-xl border border-border/40 dark:border-[#283245]/60 flex flex-col justify-between">
-            <div className="flex items-center justify-between text-secondary dark:text-emerald-400">
-              <span className="text-xs text-textMuted dark:text-[#8E98A8]">
-                {isCollege ? 'Средний балл' : 'Рейтинг'}
-              </span>
-              {isCollege ? <Icons.GraduationCap size={16} /> : <Icons.Award size={16} />}
-            </div>
-            <span className="text-2xl font-bold text-text dark:text-[#F1F5F9] mt-1 text-center">
-              {stats.loading ? '—' : stats.rating}
-            </span>
-          </div>
-          <div
-            onClick={() => navigate('/missed')}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && navigate('/missed')}
-            className="bg-surface dark:bg-[#1C2433] p-4 rounded-xl border border-border/40 dark:border-[#283245]/60 flex flex-col justify-between cursor-pointer hover:bg-slate-50 dark:hover:bg-[#232D3F] transition-colors focus:outline-none focus:ring-2 focus:ring-primary dark:focus:ring-[#4E80EE] active:scale-[0.98]"
-          >
-            <div className="flex items-center justify-between text-rose-500">
-              <span className="text-xs text-textMuted dark:text-[#8E98A8]">
-                Пропуски
-              </span>
+        </div>
+
+        {/* Passes Card */}
+        <div
+          onClick={() => navigate('/missed')}
+          className="group relative overflow-hidden rounded-2xl p-4 sm:p-5 bg-card dark:bg-[#1A1F2C] border border-border dark:border-[#2B3242] shadow-sm hover:shadow-md hover:border-accent dark:hover:border-[#38BDF8] transition-all cursor-pointer flex flex-col justify-between min-h-[110px] sm:min-h-[125px]"
+        >
+          <div className="flex items-center justify-between text-textMuted dark:text-[#8E98A8]">
+            <span className="text-[11px] sm:text-xs font-bold tracking-wide uppercase">Пропуски</span>
+            <div className="p-1.5 rounded-lg bg-bg dark:bg-[#12151B] text-warning dark:text-amber-400 group-hover:scale-110 transition-transform">
               <Icons.Clock size={16} />
             </div>
-            <div className="flex items-center justify-center mt-1">
-              <span className="text-2xl font-bold text-text dark:text-[#F1F5F9] text-center">
-                {stats.loading ? '—' : stats.passes}
-              </span>
-            </div>
+          </div>
+          <div className="mt-2 flex items-baseline justify-between">
+            <span className="text-2xl sm:text-3xl font-black text-dark dark:text-white tracking-tight">
+              {currentMonthMisses}
+            </span>
+            <span className="text-[10px] sm:text-xs font-bold text-warning dark:text-amber-400 flex items-center capitalize">
+              За {currentMonthLabel} <Icons.ChevronRight size={12} className="ml-0.5" />
+            </span>
           </div>
         </div>
-      </section>
+      </div>
 
-      {/* Quick Navigation Actions */}
-      <section aria-label="Быстрый доступ">
-        <h2 className="text-sm font-semibold text-textMuted dark:text-[#8E98A8] uppercase tracking-wider mb-3">
-          Быстрый доступ
-        </h2>
-        <div className={`grid grid-cols-2 ${isCollege ? 'sm:grid-cols-5' : 'sm:grid-cols-3 lg:grid-cols-6'} gap-3`}>
-          {QUICK_ACTIONS.map(action => {
-            const Icon = action.icon;
-            return (
-              <button
-                key={action.path}
-                onClick={() => navigate(action.path)}
-                className="bg-surface dark:bg-[#1C2433] p-4 rounded-xl border border-border/40 dark:border-[#283245]/60 hover:bg-slate-50 dark:hover:bg-[#232D3F] transition-all flex flex-col items-center justify-center text-center group active:scale-[0.98]"
-              >
-                <div className={`p-3 rounded-xl mb-2 group-hover:scale-110 transition-transform ${action.color}`}>
-                  <Icon size={22} />
-                </div>
-                <span className="text-xs font-semibold text-text dark:text-[#F1F5F9] truncate w-full">
-                  {action.title}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* Today Schedule Section */}
-      <section aria-label="Расписание на сегодня">
-        <div>
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-semibold text-textMuted dark:text-[#8E98A8] uppercase tracking-wider">
+      {/* 3. Today's Schedule Card */}
+      <div className="space-y-3 w-full min-w-0">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center space-x-2">
+            <Icons.Calendar size={18} className="text-primary dark:text-[#38BDF8]" />
+            <h2 className="text-sm sm:text-base font-bold text-dark dark:text-white">
               Расписание на сегодня
             </h2>
-            <button
-              onClick={() => navigate('/schedule')}
-              className="text-xs font-semibold text-primary dark:text-[#4E80EE] hover:underline"
-            >
-              Всё расписание →
-            </button>
           </div>
-
-          {isScheduleLoading ? (
-            <div className="bg-surface dark:bg-[#1C2433] p-8 rounded-xl border border-border/40 dark:border-[#283245]/60 flex flex-col items-center justify-center text-center">
-              <Icons.Loader2 size={24} className="animate-spin text-primary dark:text-[#4E80EE] mb-2" />
-              <p className="text-xs text-textMuted dark:text-[#8E98A8]">Загрузка расписания...</p>
-            </div>
-          ) : scheduleToday.length === 0 ? (
-            <div className="bg-surface dark:bg-[#1C2433] p-8 rounded-xl border border-border/40 dark:border-[#283245]/60 text-center">
-              <Icons.Smile size={32} className="mx-auto text-textMuted dark:text-[#8E98A8] mb-2 opacity-60" />
-              <h3 className="font-semibold text-text dark:text-[#F1F5F9] text-sm">Пар нет</h3>
-              <p className="text-xs text-textMuted dark:text-[#8E98A8] mt-0.5">Сегодня учебных занятий не запланировано</p>
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {scheduleToday.map((lesson, idx) => {
-                const timeStr = formatLessonTime(lesson);
-                const topic = getLessonTopic(lesson, todayISO, progressData);
-                const room = lesson.room || lesson.auditory || lesson.classroom;
-                const teacher = lesson.teacher || lesson.lecturer || lesson.professors?.[0];
-
-                return (
-                  <div
-                    key={idx}
-                    className="bg-surface dark:bg-[#1C2433] p-4 rounded-xl border border-border/40 dark:border-[#283245]/60 hover:bg-slate-50 dark:hover:bg-[#232D3F] transition-colors"
-                  >
-                    {/* Header: Time, Type, Corps, and Room */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        {timeStr && (
-                          <span className="px-2 py-0.5 rounded-md bg-primary/10 dark:bg-[#4E80EE]/10 text-primary dark:text-[#4E80EE] font-bold text-xs">
-                            {timeStr}
-                          </span>
-                        )}
-                        {lesson.type && (
-                          <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-bg dark:bg-[#12151B] border border-border/40 dark:border-[#283245]/60 text-textMuted dark:text-[#8E98A8]">
-                            {lesson.type}
-                          </span>
-                        )}
-                        {lesson.corps && (
-                          <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-bg dark:bg-[#12151B] border border-border/40 dark:border-[#283245]/60 text-textMuted dark:text-[#8E98A8]">
-                            {lesson.corps}
-                          </span>
-                        )}
-                      </div>
-                      {room && (
-                        <span className="text-xs font-semibold px-2 py-0.5 bg-bg dark:bg-[#12151B] border border-border/40 dark:border-[#283245]/60 rounded-md text-textMuted dark:text-[#8E98A8] shrink-0">
-                          ауд. {room}
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Discipline Name */}
-                    <h4 className="font-semibold text-text dark:text-[#F1F5F9] text-sm sm:text-base leading-snug break-words">
-                      {lesson.name || lesson.discipline || lesson.subject || "Учебное занятие"}
-                    </h4>
-
-                    {/* Seminar Lesson Topic */}
-                    {topic && (
-                      <div className="mt-2 text-xs text-textMuted dark:text-[#8E98A8] flex items-start gap-1.5 bg-bg/50 dark:bg-[#12151B]/60 p-2 rounded-lg border border-border/40 dark:border-[#283245]/60 leading-relaxed">
-                        <Icons.BookOpen size={14} className="text-primary dark:text-[#4E80EE] shrink-0 mt-0.5" />
-                        <span className="text-text dark:text-[#E2E8F0] break-words">
-                          <span className="font-semibold text-textMuted dark:text-[#8E98A8]">Тема: </span>
-                          {topic}
-                        </span>
-                      </div>
-                    )}
-
-                    {/* Teacher */}
-                    {teacher && (
-                      <div className="flex items-center gap-1.5 mt-2 text-xs text-textMuted dark:text-[#8E98A8]">
-                        <Icons.User size={13} className="shrink-0" />
-                        <span className="truncate">{teacher}</span>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          <button
+            onClick={() => navigate('/schedule')}
+            className="text-xs font-bold text-accent dark:text-[#38BDF8] hover:underline flex items-center"
+          >
+            Все расписание <Icons.ChevronRight size={13} className="ml-0.5" />
+          </button>
         </div>
-      </section>
 
-            {/* Footer Support & Source Code Links */}
-      <footer aria-label="Ссылки и поддержка" className="pt-2 pb-6 flex items-center justify-center gap-3">
+        {isScheduleLoading ? (
+          <div className="p-8 text-center rounded-2xl bg-card dark:bg-[#1A1F2C] border border-border dark:border-[#2B3242]">
+            <Icons.Loader2 size={24} className="animate-spin mx-auto text-primary dark:text-[#38BDF8] mb-2" />
+            <p className="text-xs text-textMuted dark:text-[#8E98A8] font-medium">Загрузка расписания...</p>
+          </div>
+        ) : scheduleToday.length === 0 ? (
+          <div className="p-8 text-center rounded-2xl bg-card dark:bg-[#1A1F2C] border border-border dark:border-[#2B3242]">
+            <div className="w-12 h-12 rounded-full bg-accent/10 dark:bg-[#1E6685]/30 mx-auto flex items-center justify-center text-accent dark:text-[#38BDF8] mb-2.5">
+              <Icons.CheckCircle size={22} />
+            </div>
+            <h3 className="text-sm font-bold text-dark dark:text-white">Сегодня пар нет</h3>
+            <p className="text-xs text-textMuted dark:text-[#8E98A8] mt-0.5">Отличный день для отдыха или повторения материала</p>
+          </div>
+        ) : (
+          <div className="space-y-2.5 w-full min-w-0">
+            {scheduleToday.map((lesson, idx) => {
+              const topic = getLessonTopic(lesson, todayISO, progressData);
+              return (
+              <div
+                key={lesson.id || idx}
+                className="p-3.5 sm:p-4 rounded-2xl bg-card dark:bg-[#1A1F2C] border border-border dark:border-[#2B3242] shadow-sm flex flex-col space-y-2"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-xs font-black text-primary dark:text-[#38BDF8] px-2 py-0.5 rounded-lg bg-primary/10 dark:bg-[#1E6685]/30 shrink-0">
+                    {formatLessonTime(lesson.start, lesson.end)}
+                  </span>
+                  <span className="text-[11px] font-bold text-textMuted dark:text-[#8E98A8] bg-bg dark:bg-[#12151B] px-2 py-0.5 rounded-lg shrink-0">
+                    {lesson.auditory || lesson.audience || lesson.classroom || 'Аудитория не указана'}
+                  </span>
+                </div>
+                <div className="min-w-0">
+                  <h4 className="text-sm font-bold text-dark dark:text-white line-clamp-2 leading-snug">
+                    {lesson.title || lesson.discipline}
+                  </h4>
+                  {topic && (
+                    <p className="text-xs mt-1 flex items-start leading-snug">
+                      <Icons.BookOpen size={12} className="mr-1 mt-0.5 shrink-0 text-primary dark:text-[#38BDF8]" />
+                      <span className="text-dark dark:text-[#E2E8F0] break-words">
+                        <span className="font-semibold text-textMuted dark:text-[#8E98A8]">Тема: </span>
+                        {topic}
+                      </span>
+                    </p>
+                  )}
+                  {lesson.teacher && (
+                    <p className="text-xs text-textMuted dark:text-[#8E98A8] mt-1 flex items-center min-w-0">
+                      <Icons.User size={12} className="mr-1 shrink-0" />
+                      <button
+                        type="button"
+                        onClick={() => navigate('/mail', { state: { composeTo: (lesson.teacher || '').split(',')[0].trim() } })}
+                        title="Написать преподавателю"
+                        className="truncate text-left hover:underline hover:text-secondary dark:hover:text-[#38BDF8] cursor-pointer"
+                      >
+                        {lesson.teacher}
+                      </button>
+                    </p>
+                  )}
+                </div>
+              </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* 4. Quick Nav Links — hidden on desktop, the sidebar already has all of them */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 w-full min-w-0 md:hidden">
         <button
-          onClick={() => handleOpenLink('https://t.me/DarkMSAL_supportbot')}
-          className="px-4 py-2.5 rounded-xl bg-surface dark:bg-[#1C2433] hover:bg-slate-100 dark:hover:bg-[#232D3F] border border-border/40 dark:border-[#283245]/60 text-xs font-semibold text-textMuted dark:text-[#8E98A8] hover:text-primary dark:hover:text-[#4E80EE] flex items-center space-x-2 transition-all active:scale-[0.98] shadow-sm"
+          onClick={() => navigate('/grades')}
+          className="p-3.5 rounded-2xl bg-card dark:bg-[#1A1F2C] border border-border dark:border-[#2B3242] hover:border-accent dark:hover:border-[#38BDF8] flex flex-col items-center justify-center space-y-2 text-center transition-all shadow-sm"
         >
-          <Icons.Send size={14} className="text-[#2AABEE]" />
-          <span>Поддержка</span>
+          <div className="p-2.5 rounded-xl bg-primary/10 dark:bg-[#1E6685]/30 text-primary dark:text-[#38BDF8]">
+            <Icons.GraduationCap size={20} />
+          </div>
+          <span className="text-xs font-bold text-dark dark:text-white">Успеваемость</span>
         </button>
 
         <button
-          onClick={() => handleOpenLink('https://github.com/manlitodubonzj75-cloud/DarkLK')}
-          className="px-4 py-2.5 rounded-xl bg-surface dark:bg-[#1C2433] hover:bg-slate-100 dark:hover:bg-[#232D3F] border border-border/40 dark:border-[#283245]/60 text-xs font-semibold text-textMuted dark:text-[#8E98A8] hover:text-dark dark:hover:text-white flex items-center space-x-2 transition-all active:scale-[0.98] shadow-sm"
+          onClick={() => navigate('/recordbook')}
+          className="p-3.5 rounded-2xl bg-card dark:bg-[#1A1F2C] border border-border dark:border-[#2B3242] hover:border-accent dark:hover:border-[#38BDF8] flex flex-col items-center justify-center space-y-2 text-center transition-all shadow-sm"
         >
-          <Icons.Code2 size={14} />
-          <span>Исходники</span>
+          <div className="p-2.5 rounded-xl bg-accent/10 dark:bg-[#1E6685]/30 text-accent dark:text-[#38BDF8]">
+            <Icons.BookOpen size={20} />
+          </div>
+          <span className="text-xs font-bold text-dark dark:text-white">Зачетка</span>
         </button>
-      </footer>
+
+        <button
+          onClick={() => navigate('/consultations')}
+          className="p-3.5 rounded-2xl bg-card dark:bg-[#1A1F2C] border border-border dark:border-[#2B3242] hover:border-accent dark:hover:border-[#38BDF8] flex flex-col items-center justify-center space-y-2 text-center transition-all shadow-sm"
+        >
+          <div className="p-2.5 rounded-xl bg-purple-500/10 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400">
+            <Icons.HelpCircle size={20} />
+          </div>
+          <span className="text-xs font-bold text-dark dark:text-white">Консультации</span>
+        </button>
+
+        <button
+          onClick={() => navigate('/mail')}
+          className="p-3.5 rounded-2xl bg-card dark:bg-[#1A1F2C] border border-border dark:border-[#2B3242] hover:border-accent dark:hover:border-[#38BDF8] flex flex-col items-center justify-center space-y-2 text-center transition-all shadow-sm"
+        >
+          <div className="p-2.5 rounded-xl bg-blue-500/10 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400">
+            <Icons.Mail size={20} />
+          </div>
+          <span className="text-xs font-bold text-dark dark:text-white">Почта</span>
+        </button>
+      </div>
     </div>
   );
 };
-
-export default DashboardPage;

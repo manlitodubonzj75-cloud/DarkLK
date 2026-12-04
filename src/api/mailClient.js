@@ -17,12 +17,21 @@ function isUserscriptEnv() {
 }
 
 const getBaseUrl = () => {
+  if (typeof window !== "undefined" && window.location.hostname.includes('mail.msal.ru')) {
+    return window.location.origin; // Same-origin when running on mail.msal.ru
+  }
   if (isElectron || isCapacitor || isUserscriptEnv()) {
     return 'https://mail.msal.ru';
   }
   // Local web dev proxy in vite.config.js
   return '/owa-proxy';
 };
+
+function getCookie(name) {
+  if (typeof document === 'undefined' || !document.cookie) return null;
+  const match = document.cookie.match(new RegExp('(^|;\\s*)' + name + '=([^;]*)'));
+  return match ? decodeURIComponent(match[2]) : null;
+}
 
 function gmRequest(options) {
   return new Promise((resolve, reject) => {
@@ -95,7 +104,8 @@ class MailClient {
   isAuthenticated() {
     const creds = cryptoStorage.getMailCredentials();
     const hasCreds = Boolean((creds?.username || creds?.login) && creds?.password);
-    const hasSession = Boolean(this.canary || this.sessionCookies['UserContext'] || this.sessionCookies['usercontext']);
+    const hasCookie = Boolean(getCookie('cadata') || getCookie('UserContext'));
+    const hasSession = Boolean(this.canary || this.sessionCookies['UserContext'] || this.sessionCookies['usercontext'] || hasCookie);
     return hasCreds || hasSession;
   }
 
@@ -126,6 +136,7 @@ class MailClient {
    * Download attachment file across Electron, Android Capacitor, iOS, Userscripts, and Web
    */
   async downloadAttachmentFile(attachmentId, fileName = "attachment", contentType = "application/octet-stream") {
+    await this.ensureCanary();
     if (!this.canary) {
       await this.reauthenticate();
     }
@@ -175,7 +186,24 @@ class MailClient {
       }
     }
 
-    // 2.5 Userscript mode: direct GET with Blob response via GM_xmlhttpRequest
+    // 2.5 Same-domain Web / Userscript mode: direct GET with Blob response
+    try {
+      const res = await fetch(fullUrl, {
+        method: "GET",
+        headers: reqHeaders,
+        credentials: "include"
+      });
+
+      if (res.ok) {
+        const blob = await res.blob();
+        this._triggerBlobDownload(blob, fileName);
+        return { success: true, fileName };
+      }
+    } catch (fetchErr) {
+      console.warn('[MailClient] Direct attachment fetch failed, falling back to GM or RPC:', fetchErr.message);
+    }
+
+    // 2.8 Userscript GM fallback
     if (isUserscriptEnv()) {
       try {
         const gmRes = await gmRequest({
@@ -191,23 +219,6 @@ class MailClient {
       } catch (gmErr) {
         console.warn("[MailClient] Userscript direct download failed, trying EWS fallback:", gmErr.message);
       }
-    }
-
-    // 3. Browser & Capacitor iOS: direct GET with Blob URL
-    try {
-      const res = await fetch(fullUrl, {
-        method: "GET",
-        headers: reqHeaders,
-        credentials: "include"
-      });
-
-      if (res.ok) {
-        const blob = await res.blob();
-        this._triggerBlobDownload(blob, fileName);
-        return { success: true, fileName };
-      }
-    } catch (fetchErr) {
-      console.warn('[MailClient] Direct attachment fetch failed, falling back to GetAttachment RPC:', fetchErr.message);
     }
 
     // 4. Universal Fallback: EWS JSON-RPC GetAttachment with base64 MIME
@@ -255,9 +266,6 @@ class MailClient {
     throw new Error(`Не удалось скачать вложение "${fileName}"`);
   }
 
-  /**
-   * Alias method for downloading attachments
-   */
   async downloadAttachment(attachmentId, fileName = "attachment", contentType = "application/octet-stream") {
     return await this.downloadAttachmentFile(attachmentId, fileName, contentType);
   }
@@ -286,7 +294,7 @@ class MailClient {
       if (saved) {
         this.sessionCookies = JSON.parse(saved);
       }
-      const savedCanary = localStorage.getItem("msal_mail_canary");
+      const savedCanary = localStorage.getItem("msal_mail_canary") || getCookie('X-OWA-CANARY');
       if (savedCanary) {
         this.canary = savedCanary;
       }
@@ -328,20 +336,105 @@ class MailClient {
   }
 
   _extractCanaryFromHtml(html) {
-    if (!html || typeof html !== 'string') return;
+    if (!html || typeof html !== 'string') return null;
     const match = html.match(/name="X-OWA-CANARY"\s+value="([^"]+)"/i) ||
+                  html.match(/["']?X-OWA-CANARY["']?\s*[:=]\s*["']([^"']+)["']/i) ||
+                  html.match(/["']?canary["']?\s*[:=]\s*["']([a-zA-Z0-9_\-\.]{10,})["']/i) ||
                   html.match(/window\.canary\s*=\s*["']([^"']+)["']/i) ||
-                  html.match(/"UserContext":\{"Canary":"([^"]+)"\}/i) ||
-                  html.match(/var\s+g_canary\s*=\s*["']([^"']+)["']/i);
+                  html.match(/["']?UserContext["']?\s*:\s*\{[^}]*["']?Canary["']?\s*:\s*["']([^"']+)["']/i) ||
+                  html.match(/var\s+g_canary\s*=\s*["']([^"']+)["']/i) ||
+                  html.match(/[?&;]X-OWA-CANARY=([a-zA-Z0-9_\-\.]+)/i) ||
+                  html.match(/[?&;]canary=([a-zA-Z0-9_\-\.]+)/i);
     if (match && match[1]) {
       this.canary = match[1];
       this.sessionCookies['X-OWA-CANARY'] = this.canary;
       this.saveSession();
+      return this.canary;
     }
+    return null;
+  }
+
+  async ensureCanary() {
+    if (this.canary) return this.canary;
+
+    // 1. Try reading directly from document.cookie or window globals
+    const fromCookie = getCookie('X-OWA-CANARY') || getCookie('canary');
+    if (fromCookie) {
+      this.canary = fromCookie;
+      this.sessionCookies['X-OWA-CANARY'] = this.canary;
+      this.saveSession();
+      return this.canary;
+    }
+
+    if (typeof window !== 'undefined') {
+      if (window.canary) this.canary = window.canary;
+      else if (window.g_canary) this.canary = window.g_canary;
+      if (this.canary) {
+        this.sessionCookies['X-OWA-CANARY'] = this.canary;
+        this.saveSession();
+        return this.canary;
+      }
+    }
+
+    // 2. Try GM_cookie if available
+    if (typeof GM_cookie !== 'undefined' && GM_cookie.list) {
+      try {
+        const gmCanary = await new Promise((res) => {
+          GM_cookie.list({ url: 'https://mail.msal.ru/' }, (cookies, err) => {
+            if (!err && Array.isArray(cookies)) {
+              const c = cookies.find(it => it.name.toUpperCase() === 'X-OWA-CANARY' || it.name.toLowerCase() === 'canary');
+              if (c) return res(c.value);
+            }
+            res(null);
+          });
+        });
+        if (gmCanary) {
+          this.canary = gmCanary;
+          this.sessionCookies['X-OWA-CANARY'] = this.canary;
+          this.saveSession();
+          return this.canary;
+        }
+      } catch (_) {}
+    }
+
+    // 3. Probe /owa/ page to extract canary from HTML
+    try {
+      const probeRes = await this.rawRequest('/owa/', { method: 'GET' });
+      if (typeof probeRes.data === 'string') {
+        const extracted = this._extractCanaryFromHtml(probeRes.data);
+        if (extracted) return extracted;
+      }
+      const fromCookieAfterProbe = getCookie('X-OWA-CANARY') || getCookie('canary');
+      if (fromCookieAfterProbe) {
+        this.canary = fromCookieAfterProbe;
+        this.sessionCookies['X-OWA-CANARY'] = this.canary;
+        this.saveSession();
+        return this.canary;
+      }
+    } catch (_) {}
+
+    return this.canary;
   }
 
   getCookieHeader() {
-    return Object.entries(this.sessionCookies)
+    // When physically on mail.msal.ru, browser automatically sends all first-party cookies.
+    // Overriding Cookie header with incomplete cookies breaks OWA auth!
+    if (typeof window !== 'undefined' && window.location.hostname.includes('mail.msal.ru')) {
+      return null;
+    }
+
+    // In userscript on lk.msal.ru, if we do not have cadata or UserContext, do not override!
+    const hasRealSessionCookie = Object.keys(this.sessionCookies).some(k =>
+      k.toLowerCase() === 'cadata' || k.toLowerCase() === 'usercontext'
+    );
+    if (isUserscriptEnv() && !hasRealSessionCookie) {
+      return null;
+    }
+
+    const entries = Object.entries(this.sessionCookies).filter(([k]) => Boolean(k));
+    if (entries.length === 0) return null;
+
+    return entries
       .map(([k, v]) => `${k}=${v}`)
       .join('; ');
   }
@@ -403,7 +496,40 @@ class MailClient {
       };
     }
 
-    // 2.5 Userscript mode: GM_xmlhttpRequest
+    // 2.2 Same-origin browser fetch on mail.msal.ru
+    if (typeof window !== 'undefined' && window.location.hostname.includes('mail.msal.ru')) {
+      const fetchHeaders = new Headers(reqHeaders);
+      const res = await fetch(fullUrl, {
+        method,
+        headers: fetchHeaders,
+        body,
+        redirect: 'follow',
+        credentials: 'include'
+      });
+
+      let data;
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        data = await res.json().catch(() => null);
+      } else {
+        data = await res.text().catch(() => '');
+      }
+
+      const resHeaders = {};
+      res.headers.forEach((val, key) => {
+        resHeaders[key] = val;
+      });
+
+      return {
+        status: res.status,
+        statusText: res.statusText,
+        ok: res.ok,
+        headers: resHeaders,
+        data
+      };
+    }
+
+    // 2.5 Userscript mode: GM_xmlhttpRequest on lk.msal.ru
     if (isUserscriptEnv()) {
       const gmRes = await gmRequest({
         method,
@@ -509,7 +635,6 @@ class MailClient {
       }
     }
 
-    // If redirected or received HTML containing login page error
     if (typeof res.data === 'string') {
       if (res.data.includes('logonForm') && (res.data.includes('reason=2') || res.data.includes('signInExpl'))) {
         throw new Error('Неверный логин или пароль от почты МГЮА');
@@ -517,25 +642,8 @@ class MailClient {
       this._extractCanaryFromHtml(res.data);
     }
 
-    // Probe /owa/ to fetch page HTML and extract canary if not found yet
-    if (!this.canary) {
-      try {
-        const probeRes = await this.rawRequest('/owa/', { method: 'GET' });
-        if (typeof probeRes.data === 'string') {
-          this._extractCanaryFromHtml(probeRes.data);
-        }
-        if (probeRes.headers?.['x-owa-canary']) {
-          this.canary = probeRes.headers['x-owa-canary'];
-          this.sessionCookies['X-OWA-CANARY'] = this.canary;
-        }
-      } catch (probeErr) {
-        console.warn('[MailClient] Probe /owa/ warning:', probeErr.message);
-      }
-    }
-
-    if (this.canary) {
-      this.sessionCookies['X-OWA-CANARY'] = this.canary;
-    }
+    // Ensure canary after login
+    await this.ensureCanary();
 
     return true;
   }
@@ -566,7 +674,7 @@ class MailClient {
       } catch (err) {
         lastError = err;
         if (err.message && err.message.includes('Неверный логин')) {
-          continue; // try next candidate format
+          continue;
         }
         throw err;
       }
@@ -586,7 +694,7 @@ class MailClient {
     if (this.isAuthenticating) return;
     this.isAuthenticating = true;
     try {
-      const creds = cryptoStorage.getMailCredentials() || cryptoStorage.getSavedCredentials();
+      const creds = cryptoStorage.getMailCredentials() || (await cryptoStorage.getSavedCredentialsAsync());
       const user = creds?.username || creds?.login;
       const pass = creds?.password;
       if (!user || !pass) {
@@ -607,6 +715,8 @@ class MailClient {
   }
 
   async serviceCall(action, payload, retryCount = 0) {
+    await this.ensureCanary();
+
     const fullUrl = `${getBaseUrl()}/owa/service.svc?action=${action}`;
     const cookieHeader = this.getCookieHeader();
 
@@ -641,7 +751,16 @@ class MailClient {
         this.sessionCookies['X-OWA-CANARY'] = this.canary;
         this.saveSession();
       }
-      res.data = res.data || (res.text ? JSON.parse(res.text) : null);
+
+      // The main process hands the body back as raw text; Exchange JSON must be parsed here.
+      let data = res.data ?? res.text ?? null;
+      if (typeof data === 'string' && data) {
+        const trimmed = data.trim();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          try { data = JSON.parse(trimmed); } catch (_) {}
+        }
+      }
+      res.data = data;
     }
     // 2. Capacitor HTTP mode
     else if (isCapacitor) {
@@ -670,7 +789,33 @@ class MailClient {
         data: capRes.data
       };
     }
-    // 2.5 Userscript mode: use GM_xmlhttpRequest
+    // 2.2 Native Same-Origin fetch on mail.msal.ru
+    else if (typeof window !== 'undefined' && window.location.hostname.includes('mail.msal.ru')) {
+      const fetchHeaders = new Headers(headers);
+      if (this.canary) fetchHeaders.set('X-OWA-CANARY', this.canary);
+      const webRes = await fetch(fullUrl, {
+        method: 'POST',
+        headers: fetchHeaders,
+        body: JSON.stringify(payload),
+        credentials: 'include'
+      });
+
+      let data = null;
+      try {
+        data = await webRes.json();
+      } catch (_) {
+        data = await webRes.text().catch(() => null);
+      }
+
+      res = {
+        status: webRes.status,
+        statusText: webRes.statusText,
+        ok: webRes.ok,
+        headers: Object.fromEntries(webRes.headers.entries()),
+        data
+      };
+    }
+    // 2.5 Userscript mode on lk.msal.ru
     else if (isUserscriptEnv()) {
       const gmRes = await gmRequest({
         method: "POST",
@@ -702,7 +847,6 @@ class MailClient {
         data
       };
     }
-
     // 3. Web Dev Proxy mode
     else {
       const fetchHeaders = new Headers(headers);

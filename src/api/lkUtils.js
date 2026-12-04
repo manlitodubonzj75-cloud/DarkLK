@@ -283,6 +283,12 @@ export function detectActiveSemester(progressData = [], user = null, studentInfo
 
   detectedCourse = Math.max(1, detectedCourse || 1);
   const expectedSem = isAutumn ? (detectedCourse * 2 - 1) : (detectedCourse * 2);
+  const clampToSeason = (sem, course) => {
+    const n = Number(sem) || 0;
+    const courseMax = Math.max(1, Number(course) || detectedCourse) * 2;
+    // A semester is never before the course started nor after its last one.
+    return Math.min(courseMax, Math.max(Math.max(1, courseMax - 1), n));
+  };
 
   // 2. If progressData has item.semesters structure (Bachelor / MSAL 1C standard)
   if (Array.isArray(progressData) && progressData.length > 0) {
@@ -303,16 +309,18 @@ export function detectActiveSemester(progressData = [], user = null, studentInfo
           };
         }
 
-        // Season parity match (odd for autumn, even for spring)
+        // Season parity match (odd for autumn, even for spring). Seasons are ordered,
+        // so the last one is the furthest ahead: clamp it to the current course so
+        // that leftover years in the payload cannot select a semester we never reached.
         const seasonal = item.semesters.filter(s => {
           const sNum = Number(s.semester || s.num || s.semestr || 0);
-          return isAutumn ? (sNum % 2 !== 0) : (sNum % 2 === 0);
+          return sNum > 0 && (isAutumn ? (sNum % 2 !== 0) : (sNum % 2 === 0));
         });
         if (seasonal.length > 0) {
           const matched = seasonal[seasonal.length - 1];
           return {
             course: itemCourse,
-            semester: Number(matched.semester || matched.num || matched.semestr),
+            semester: clampToSeason(matched.semester || matched.num || matched.semestr, itemCourse),
             isAutumn
           };
         }
@@ -321,7 +329,7 @@ export function detectActiveSemester(progressData = [], user = null, studentInfo
         const chosen = isAutumn ? item.semesters[0] : item.semesters[item.semesters.length - 1];
         return {
           course: itemCourse,
-          semester: Number(chosen.semester || chosen.num || chosen.semestr || expectedSem),
+          semester: clampToSeason(chosen?.semester || chosen?.num || chosen?.semestr || expectedSem, itemCourse),
           isAutumn
         };
       }
@@ -342,32 +350,41 @@ export function detectActiveSemester(progressData = [], user = null, studentInfo
         };
       }
 
-      const seasonal = progressData.find(s => {
+      // Prefer the seasonal entry of the detected course that is closest to today
+      // (the list may contain other courses, so "find" order is not a priority).
+      const candidates = progressData.filter(s => {
         const sNum = Number(s.semester || s.semestr || 0);
         const cNum = Number(s.course || s.coures || Math.ceil(sNum / 2));
-        return cNum === detectedCourse && (isAutumn ? (sNum % 2 !== 0) : (sNum % 2 === 0));
+        return sNum > 0 && cNum === detectedCourse && (isAutumn ? (sNum % 2 !== 0) : (sNum % 2 === 0));
       });
-      if (seasonal) {
+      if (candidates.length > 0) {
+        const closest = candidates.reduce((best, s) => (
+          Math.abs(Number(s.semester || s.semestr) - expectedSem) <
+          Math.abs(Number(best.semester || best.semestr) - expectedSem) ? s : best
+        ));
         return {
           course: detectedCourse,
-          semester: Number(seasonal.semester || seasonal.semestr),
+          semester: clampToSeason(closest.semester || closest.semestr, detectedCourse),
           isAutumn
         };
       }
     }
   }
 
-  // 3. User profile semester adjustment (in case 1C provided end-of-year semester e.g. 6 in autumn)
-  let userSem = Number(user?.semester || studentInfo?.semester || 0);
+  // 3. The calendar wins over the profile: 1C reports the last semester of the
+  // academic year (e.g. 6 during the autumn term), so `user.semester` is only a
+  // hint that must be normalised to the current course/season.
+  const userSem = Number(user?.semester || studentInfo?.semester || 0);
   if (userSem > 0) {
-    if (isAutumn && userSem % 2 === 0) {
-      userSem -= 1;
-    } else if (!isAutumn && userSem % 2 !== 0) {
-      userSem += 1;
+    let normalised = userSem;
+    if (isAutumn && normalised % 2 === 0) {
+      normalised -= 1;
+    } else if (!isAutumn && normalised % 2 !== 0) {
+      normalised += 1;
     }
     return {
       course: detectedCourse,
-      semester: userSem,
+      semester: clampToSeason(normalised, detectedCourse),
       isAutumn
     };
   }

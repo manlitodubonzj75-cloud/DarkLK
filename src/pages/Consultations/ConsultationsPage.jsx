@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { lkService, formatISODate, getMondayOfWeek, cacheService } from '../../api';
+import { lkService, formatISODate, getMondayOfWeek, cacheService, matchDiscipline } from '../../api';
+import { collectRetakeDisciplines } from '../../api/utils/admission.js';
 import { Card } from '../../components/common/Card';
 import { Icons } from '../../components/common/Icons';
 import { Badge } from '../../components/common/Badge';
@@ -27,6 +28,17 @@ export const ConsultationsPage = () => {
   const [loadingBookingData, setLoadingBookingData] = useState(false);
   const [isBooking, setIsBooking] = useState(false);
   const [bookMessage, setBookMessage] = useState({ text: '', type: '' });
+  const [isBookingModalOpen, setIsBookingModalOpen] = useState(false);
+
+  // Disciplines that require retake, derived from the cached progress tree.
+  const [retakePool, setRetakePool] = useState(() => {
+    const progress = cacheService.get('progress_with_lessons_latest');
+    try {
+      return collectRetakeDisciplines(progress || {});
+    } catch (_) {
+      return [];
+    }
+  });
 
   // Optimal 21-day window for instant 1C backend responses (under 400ms)
   const [startDate] = useState(() => {
@@ -97,6 +109,22 @@ export const ConsultationsPage = () => {
     loadMyConsultations();
   }, [loadMyConsultations]);
 
+  // Keep the retake pool in sync with progress updates (Grades page, sync, pull-to-refresh)
+  useEffect(() => {
+    const refreshPool = () => {
+      const progress = cacheService.get('progress_with_lessons_latest');
+      try {
+        setRetakePool(collectRetakeDisciplines(progress || {}));
+      } catch (err) {
+        console.warn('Retake pool warning:', err);
+      }
+    };
+    refreshPool();
+
+    window.addEventListener('msal-progress-updated', refreshPool);
+    return () => window.removeEventListener('msal-progress-updated', refreshPool);
+  }, []);
+
   useEffect(() => {
     loadDisciplinesAndThemes();
   }, [loadDisciplinesAndThemes]);
@@ -130,6 +158,7 @@ export const ConsultationsPage = () => {
       loadTeachers(selectedDiscipline);
       setAvailableSlots([]);
       setSelectedTeacher('');
+      setSelectedTheme('');
     } else {
       setTeachers([]);
       setSelectedTeacher('');
@@ -189,9 +218,9 @@ export const ConsultationsPage = () => {
     setIsBooking(true);
     setBookMessage({ text: '', type: '' });
     try {
-      const disciplineObj = disciplines.find(d => d.id === selectedDiscipline);
-      const teacherObj = teachers.find(t => t.id === selectedTeacher);
-      const themeObj = themes.find(t => t.id === selectedTheme);
+      const disciplineObj = disciplines.find(d => String(d.id) === String(selectedDiscipline));
+      const teacherObj = teachers.find(t => String(t.id) === String(selectedTeacher));
+      const themeObj = themes.find(t => String(t.id) === String(selectedTheme));
       
       const payload = {
         day: slot.day,
@@ -230,6 +259,7 @@ export const ConsultationsPage = () => {
 
       // Clear slots to prevent double booking
       setAvailableSlots(prev => prev.filter(s => s.startConsultation !== slot.startConsultation));
+      setIsBookingModalOpen(false);
     } catch (err) {
       setBookMessage({ text: err.message || 'Ошибка бронирования', type: 'error' });
     } finally {
@@ -265,6 +295,41 @@ export const ConsultationsPage = () => {
   };
 
   const hasBookings = myConsultations && myConsultations.length > 0;
+
+  // Map a retake-pool discipline onto the booking form's discipline list.
+  // Progress ids and /disciplines/student ids come from different endpoints,
+  // so the match goes through the fuzzy name comparator. The comparator is broad
+  // ("Гражданское право (особ.)" also matches "... (общая часть)"), so prefer an
+  // exact normalized-name match before accepting the first fuzzy hit.
+  const selectRetakeDiscipline = (retakeItem) => {
+    setIsBookingModalOpen(true);
+
+    const target = retakeItem?.name;
+    if (!target) return;
+
+    const norm = (s) => String(s || '').toLowerCase().replace(/[^a-zа-я0-9]/gi, '');
+    const targetNorm = norm(target);
+
+    const exact = disciplines.find((d) => norm(d.name) === targetNorm);
+    const matched = exact || disciplines.find((d) => matchDiscipline(d.name, target));
+    if (matched) {
+      setSelectedDiscipline(String(matched.id));
+      setBookMessage({ text: '', type: '' });
+      return;
+    }
+
+    setSelectedDiscipline('');
+    // While the discipline list is still loading, don't claim it's missing.
+    if (disciplines.length === 0) {
+      setBookMessage({ text: 'Список дисциплин загружается — выберите её в поле «Дисциплина».', type: 'error' });
+      return;
+    }
+
+    setBookMessage({
+      text: `«${target}» не найдена в списке дисциплин для записи. Выберите её вручную в поле «Дисциплина».`,
+      type: 'error'
+    });
+  };
 
   // Render Section 1: Bookings List
   const renderBookingsBlock = () => (
@@ -377,6 +442,199 @@ export const ConsultationsPage = () => {
     </div>
   );
 
+  // Render Section 1.5: Disciplines requiring retake (auto-derived from admission rules)
+  const renderRetakePool = () => {
+    if (retakePool.length === 0) return null;
+
+    return (
+      <div className="space-y-3.5 min-w-0 w-full">
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold uppercase tracking-wider text-amber-700 dark:text-[#E5983A] flex items-center gap-1.5">
+              <Icons.AlertCircle size={15} className="shrink-0" />
+              <span>Требуется отработка ({retakePool.length})</span>
+            </h2>
+            <p className="text-[11px] text-textMuted dark:text-[#8E98A8] mt-1 leading-relaxed">
+              Нажмите на предмет, чтобы записаться.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 min-w-0 w-full">
+          {retakePool.map((item, idx) => (
+            <button
+              key={`${item.id || item.name}-${idx}`}
+              onClick={() => selectRetakeDiscipline(item)}
+              className="text-left w-full flex items-center justify-between gap-2 bg-card border border-amber-300 dark:border-[#4A3323] p-4 rounded-2xl hover:border-amber-400 dark:hover:border-[#E5983A] hover:shadow-md transition-all min-w-0 overflow-hidden"
+            >
+              <p className="font-bold text-sm text-dark dark:text-white leading-snug break-words min-w-0">
+                {item.name}
+              </p>
+              <Icons.ChevronRight size={16} className="shrink-0 text-textMuted dark:text-[#8E98A8]" />
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  const renderBookMessage = () => (
+    bookMessage.text ? (
+      <div className={`p-4 rounded-2xl text-xs sm:text-sm font-bold border flex items-center space-x-2.5 ${
+        bookMessage.type === 'error'
+          ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900/50 text-rose-700 dark:text-rose-300'
+          : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/50 text-emerald-700 dark:text-emerald-300'
+      }`}>
+        {bookMessage.type === 'error'
+          ? <Icons.AlertCircle size={18} className="shrink-0" />
+          : <Icons.CheckCircle size={18} className="shrink-0" />}
+        <span>{bookMessage.text}</span>
+      </div>
+    ) : null
+  );
+
+  const renderBookingForm = () => (
+    <Card className="p-5 space-y-4 min-w-0 w-full border border-border dark:border-[#2B3242]">
+      <div className="space-y-3.5">
+        {/* Discipline Select */}
+        <div>
+          <label className="block text-xs font-bold text-dark dark:text-white mb-1.5">
+            Дисциплина
+          </label>
+          <select
+            className="w-full p-3 bg-bg dark:bg-[#12151B] border border-border dark:border-[#2B3242] rounded-xl text-xs sm:text-sm font-medium text-dark dark:text-white focus:outline-none focus:border-primary transition-colors disabled:opacity-50"
+            value={selectedDiscipline}
+            onChange={(e) => setSelectedDiscipline(e.target.value)}
+            disabled={loadingBookingData || disciplines.length === 0}
+          >
+            <option value="">
+              {disciplines.length === 0 ? '-- Дисциплины загружаются... --' : '-- Выберите дисциплину --'}
+            </option>
+            {disciplines.map(d => (
+              <option key={d.id} value={d.id}>{d.name}</option>
+            ))}
+          </select>
+
+          {disciplines.length === 0 && !loadingBookingData && (
+            <button
+              onClick={loadDisciplinesAndThemes}
+              className="mt-2 text-xs font-bold text-secondary dark:text-[#38BDF8] hover:underline"
+            >
+              Повторить загрузку дисциплин →
+            </button>
+          )}
+        </div>
+
+        {/* Teacher Select */}
+        {selectedDiscipline && (
+          <div>
+            <label className="block text-xs font-bold text-dark dark:text-white mb-1.5">
+              Преподаватель
+            </label>
+            <select
+              className="w-full p-3 bg-bg dark:bg-[#12151B] border border-border dark:border-[#2B3242] rounded-xl text-xs sm:text-sm font-medium text-dark dark:text-white focus:outline-none focus:border-primary transition-colors disabled:opacity-50"
+              value={selectedTeacher}
+              onChange={(e) => setSelectedTeacher(e.target.value)}
+              disabled={loadingBookingData || teachers.length === 0}
+            >
+              <option value="">
+                {teachers.length === 0 && loadingBookingData
+                  ? '-- Поиск преподавателей кафедры... --'
+                  : '-- Выберите преподавателя --'}
+              </option>
+              {teachers.map(t => (
+                <option key={t.id} value={t.id}>{t.name}</option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {/* Theme Select */}
+        {selectedDiscipline && selectedTeacher && (
+          <div>
+            <label className="block text-xs font-bold text-dark dark:text-white mb-1.5">
+              Причина отработки / тема
+            </label>
+            <select
+              className="w-full p-3 bg-bg dark:bg-[#12151B] border border-border dark:border-[#2B3242] rounded-xl text-xs sm:text-sm font-medium text-dark dark:text-white focus:outline-none focus:border-primary transition-colors disabled:opacity-50"
+              value={selectedTheme}
+              onChange={(e) => setSelectedTheme(e.target.value)}
+              disabled={loadingBookingData || themes.length === 0}
+            >
+              <option value="">-- Выберите причину обращения --</option>
+              {themes.map(t => (
+                <option key={t.id} value={t.id}>{t.name}</option>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+
+  const renderSlots = () => {
+    if (!selectedDiscipline || !selectedTeacher) return null;
+
+    return (
+      <div className="space-y-3 min-w-0 w-full pt-1">
+        <h3 className="text-xs font-bold uppercase tracking-wider text-textMuted dark:text-[#8E98A8] px-1">
+          Доступные слоты для записи
+        </h3>
+
+        {loadingBookingData ? (
+          <Card className="p-8 text-center flex flex-col items-center justify-center border border-border dark:border-[#2B3242]">
+            <LoadingSpinner size={6} text="Поиск открытых слотов преподавателя..." />
+          </Card>
+        ) : availableSlots.length === 0 ? (
+          <Card className="p-8 text-center bg-transparent border border-dashed border-border dark:border-[#2B3242]">
+            <div className="w-12 h-12 rounded-full bg-accent/10 dark:bg-[#1E6685]/30 flex items-center justify-center mx-auto mb-3 text-accent dark:text-[#38BDF8]">
+              <Icons.Calendar size={22} />
+            </div>
+            <p className="text-sm font-bold text-dark dark:text-white">
+              Нет открытых слотов на ближайшие даты
+            </p>
+            <p className="text-xs text-textMuted dark:text-[#8E98A8] mt-1">
+              Попробуйте выбрать другого преподавателя кафедры
+            </p>
+          </Card>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0 w-full">
+            {availableSlots.map((slot, idx) => (
+              <button
+                key={idx}
+                disabled={isBooking}
+                onClick={() => handleBook(slot)}
+                className="text-left w-full bg-card border border-border dark:border-[#2B3242] p-4 rounded-2xl hover:border-accent dark:hover:border-[#38BDF8] hover:shadow-md transition-all disabled:opacity-50 group min-w-0 overflow-hidden"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5 mb-2 w-full min-w-0">
+                  <span className="font-bold text-xs sm:text-sm text-dark dark:text-white truncate">
+                    {formatDate(slot.startConsultation || slot.start)}
+                  </span>
+                  <Badge type="secondary" className="shrink-0 text-[11px] group-hover:bg-accent group-hover:text-white transition-colors">
+                    {formatTime(slot.startConsultation || slot.start)}
+                  </Badge>
+                </div>
+
+                <div className="text-xs text-textMuted dark:text-[#8E98A8] mt-2 pt-2 border-t border-border dark:border-[#2B3242] space-y-1">
+                  <div className="flex justify-between">
+                    <span>Длительность:</span>
+                    <span className="font-semibold text-dark dark:text-white">{slot.between || '15 мин'}</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span>Аудитория:</span>
+                    <span className="font-semibold text-dark dark:text-white truncate ml-2">
+                      {slot.auditory?.name || slot.auditory || 'Кафедра'} {slot.corps ? `(${slot.corps})` : ''}
+                    </span>
+                  </div>
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   // Render Section 2: Booking Form & Slots
   const renderBookingBlock = () => (
     <div className="space-y-4 min-w-0 w-full">
@@ -386,156 +644,54 @@ export const ConsultationsPage = () => {
         </h2>
       </div>
 
-      {bookMessage.text && (
-        <div className={`p-4 rounded-2xl text-xs sm:text-sm font-bold border flex items-center space-x-2.5 ${
-          bookMessage.type === 'error' 
-            ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900/50 text-rose-700 dark:text-rose-300' 
-            : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/50 text-emerald-700 dark:text-emerald-300'
-        }`}>
-          <Icons.AlertCircle size={18} className="shrink-0" />
-          <span>{bookMessage.text}</span>
-        </div>
-      )}
-
-      {/* Form Selection Card */}
-      <Card className="p-5 space-y-4 min-w-0 w-full border border-border dark:border-[#2B3242]">
-        <div className="space-y-3.5">
-          {/* Discipline Select */}
-          <div>
-            <label className="block text-xs font-bold text-dark dark:text-white mb-1.5">
-              1. Дисциплина
-            </label>
-            <select 
-              className="w-full p-3 bg-bg dark:bg-[#12151B] border border-border dark:border-[#2B3242] rounded-xl text-xs sm:text-sm font-medium text-dark dark:text-white focus:outline-none focus:border-primary transition-colors disabled:opacity-50"
-              value={selectedDiscipline}
-              onChange={(e) => setSelectedDiscipline(e.target.value)}
-              disabled={loadingBookingData || disciplines.length === 0}
-            >
-              <option value="">
-                {disciplines.length === 0 ? '-- Дисциплины загружаются... --' : '-- Выберите дисциплину --'}
-              </option>
-              {disciplines.map(d => (
-                <option key={d.id} value={d.id}>{d.name}</option>
-              ))}
-            </select>
-
-            {disciplines.length === 0 && !loadingBookingData && (
-              <button
-                onClick={loadDisciplinesAndThemes}
-                className="mt-2 text-xs font-bold text-secondary dark:text-[#38BDF8] hover:underline"
-              >
-                Повторить загрузку дисциплин →
-              </button>
-            )}
-          </div>
-
-          {/* Teacher Select */}
-          {selectedDiscipline && (
-            <div>
-              <label className="block text-xs font-bold text-dark dark:text-white mb-1.5">
-                2. Преподаватель
-              </label>
-              <select 
-                className="w-full p-3 bg-bg dark:bg-[#12151B] border border-border dark:border-[#2B3242] rounded-xl text-xs sm:text-sm font-medium text-dark dark:text-white focus:outline-none focus:border-primary transition-colors disabled:opacity-50"
-                value={selectedTeacher}
-                onChange={(e) => setSelectedTeacher(e.target.value)}
-                disabled={loadingBookingData || teachers.length === 0}
-              >
-                <option value="">
-                  {teachers.length === 0 && loadingBookingData 
-                    ? '-- Поиск преподавателей кафедры... --' 
-                    : '-- Выберите преподавателя --'}
-                </option>
-                {teachers.map(t => (
-                  <option key={t.id} value={t.id}>{t.name}</option>
-                ))}
-              </select>
-            </div>
-          )}
-          
-          {/* Theme Select */}
-          {selectedDiscipline && selectedTeacher && (
-            <div>
-              <label className="block text-xs font-bold text-dark dark:text-white mb-1.5">
-                3. Причина отработки / тема
-              </label>
-              <select 
-                className="w-full p-3 bg-bg dark:bg-[#12151B] border border-border dark:border-[#2B3242] rounded-xl text-xs sm:text-sm font-medium text-dark dark:text-white focus:outline-none focus:border-primary transition-colors disabled:opacity-50"
-                value={selectedTheme}
-                onChange={(e) => setSelectedTheme(e.target.value)}
-                disabled={loadingBookingData || themes.length === 0}
-              >
-                <option value="">-- Выберите причину обращения --</option>
-                {themes.map(t => (
-                  <option key={t.id} value={t.id}>{t.name}</option>
-                ))}
-              </select>
-            </div>
-          )}
-        </div>
-      </Card>
-
-      {/* Slots Section */}
-      {selectedDiscipline && selectedTeacher && (
-        <div className="space-y-3 min-w-0 w-full pt-1">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-textMuted dark:text-[#8E98A8] px-1">
-            Доступные слоты для записи
-          </h3>
-          
-          {loadingBookingData ? (
-            <Card className="p-8 text-center flex flex-col items-center justify-center border border-border dark:border-[#2B3242]">
-              <LoadingSpinner size={6} text="Поиск открытых слотов преподавателя..." />
-            </Card>
-          ) : availableSlots.length === 0 ? (
-            <Card className="p-8 text-center bg-transparent border border-dashed border-border dark:border-[#2B3242]">
-              <div className="w-12 h-12 rounded-full bg-accent/10 dark:bg-[#1E6685]/30 flex items-center justify-center mx-auto mb-3 text-accent dark:text-[#38BDF8]">
-                <Icons.Calendar size={22} />
-              </div>
-              <p className="text-sm font-bold text-dark dark:text-white">
-                Нет открытых слотов на ближайшие даты
-              </p>
-              <p className="text-xs text-textMuted dark:text-[#8E98A8] mt-1">
-                Попробуйте выбрать другого преподавателя кафедры
-              </p>
-            </Card>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 min-w-0 w-full">
-              {availableSlots.map((slot, idx) => (
-                <button
-                  key={idx}
-                  disabled={isBooking}
-                  onClick={() => handleBook(slot)}
-                  className="text-left w-full bg-card border border-border dark:border-[#2B3242] p-4 rounded-2xl hover:border-accent dark:hover:border-[#38BDF8] hover:shadow-md transition-all disabled:opacity-50 group min-w-0 overflow-hidden"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-1.5 mb-2 w-full min-w-0">
-                    <span className="font-bold text-xs sm:text-sm text-dark dark:text-white truncate">
-                      {formatDate(slot.startConsultation || slot.start)}
-                    </span>
-                    <Badge type="secondary" className="shrink-0 text-[11px] group-hover:bg-accent group-hover:text-white transition-colors">
-                      {formatTime(slot.startConsultation || slot.start)}
-                    </Badge>
-                  </div>
-                  
-                  <div className="text-xs text-textMuted dark:text-[#8E98A8] mt-2 pt-2 border-t border-border dark:border-[#2B3242] space-y-1">
-                    <div className="flex justify-between">
-                      <span>Длительность:</span>
-                      <span className="font-semibold text-dark dark:text-white">{slot.between || '15 мин'}</span>
-                    </div>
-                    <div className="flex justify-between items-center">
-                      <span>Аудитория:</span>
-                      <span className="font-semibold text-dark dark:text-white truncate ml-2">
-                        {slot.auditory?.name || slot.auditory || 'Кафедра'} {slot.corps ? `(${slot.corps})` : ''}
-                      </span>
-                    </div>
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+      {renderBookMessage()}
+      {renderBookingForm()}
+      {renderSlots()}
     </div>
   );
+
+  // Modal opened right from a retake card: teacher, reason and slot in one place
+  const renderBookingModal = () => {
+    if (!isBookingModalOpen) return null;
+
+    const disciplineName = disciplines.find(d => String(d.id) === String(selectedDiscipline))?.name;
+
+    return (
+      <div
+        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm sm:p-4"
+        onClick={() => setIsBookingModalOpen(false)}
+      >
+        <div
+          className="w-full sm:max-w-lg max-h-[92vh] sm:max-h-[85vh] flex flex-col bg-card dark:bg-[#1A1F2C] rounded-t-3xl sm:rounded-3xl border border-border dark:border-[#2B3242] shadow-2xl overflow-hidden"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="shrink-0 flex items-start justify-between gap-3 px-4 py-3.5 border-b border-border dark:border-[#2B3242]">
+            <div className="min-w-0">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-textMuted dark:text-[#8E98A8]">
+                Запись на отработку
+              </p>
+              <h3 className="text-sm font-black text-dark dark:text-white leading-snug mt-0.5 break-words">
+                {disciplineName || 'Выберите дисциплину'}
+              </h3>
+            </div>
+            <button
+              onClick={() => setIsBookingModalOpen(false)}
+              className="p-2 -mr-1 rounded-xl text-textMuted dark:text-[#8E98A8] hover:bg-bg dark:hover:bg-[#232D3F] transition-colors shrink-0"
+              title="Закрыть"
+            >
+              <Icons.X size={18} />
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
+            {renderBookMessage()}
+            {renderBookingForm()}
+            {renderSlots()}
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   // Render Section 3: Empty State Notice
   const renderEmptyNotice = () => (
@@ -564,8 +720,15 @@ export const ConsultationsPage = () => {
       </div>
 
       {/* Dynamic Unified Layout:
-          If bookings exist: Bookings block TOP -> Booking params block BOTTOM
-          If NO bookings: Booking params block TOP -> Explanatory notice BOTTOM */}
+          Retake pool (if any) is always on top: it is the reason to be here.
+          If bookings exist: Bookings block -> Booking params block.
+          If NO bookings: Retake pool -> Booking params -> Explanatory notice */}
+      {retakePool.length > 0 && (
+        <div className="pb-1">
+          {renderRetakePool()}
+        </div>
+      )}
+
       {hasBookings ? (
         <div className="space-y-8">
           {renderBookingsBlock()}
@@ -581,6 +744,8 @@ export const ConsultationsPage = () => {
           </div>
         </div>
       )}
+
+      {renderBookingModal()}
     </div>
   );
 };

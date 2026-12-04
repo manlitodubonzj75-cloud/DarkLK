@@ -2,11 +2,17 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App.jsx';
 import './index.css';
+import { cryptoStorage } from './api/cryptoStorage.js';
 
 // Mark environment as Userscript
 if (typeof window !== 'undefined') {
   window.__DARKMSAL_USERSCRIPT__ = true;
 }
+
+// Pre-initialize cryptoStorage keystore & GM cross-domain vault on userscript launch
+cryptoStorage.init().catch((err) => {
+  console.warn('[Userscript] Early cryptoStorage init notice:', err);
+});
 
 function initDarkMSAL() {
   if (typeof document === 'undefined') return;
@@ -18,14 +24,35 @@ function initDarkMSAL() {
     return;
   }
 
+  const isMailDomain = window.location.hostname.includes('mail.msal.ru');
+
+  // If on mail.msal.ru, ensure we start on #/mail route
+  if (isMailDomain) {
+    if (!window.location.hash || window.location.hash === '#/' || window.location.hash === '#') {
+      window.location.hash = '#/mail';
+    }
+  }
+
   const isEnabled = localStorage.getItem('darkmsal_active') !== 'false';
 
   // Toggle background legacy university site visibility and scrolling to prevent CPU/touch conflicts
   const updateLegacySite = (darkActive) => {
+    // University LK root
     const origRoot = document.getElementById('root');
     if (origRoot) {
       origRoot.style.display = darkActive ? 'none' : '';
     }
+
+    // OWA Webmail containers
+    const owaContainers = [
+      document.getElementById('owa'),
+      document.getElementById('primaryContainer'),
+      document.getElementById('contentContainer')
+    ];
+    for (const c of owaContainers) {
+      if (c) c.style.display = darkActive ? 'none' : '';
+    }
+
     if (darkActive) {
       document.documentElement.style.overflow = 'hidden';
       document.body.style.overflow = 'hidden';
@@ -88,10 +115,10 @@ function initDarkMSAL() {
   rootContainer.style.display = isEnabled ? 'block' : 'none';
   rootContainer.style.backgroundColor = '#0b0f19';
 
-  // Floating button to return to DarkMSAL from legacy university LK
+  // Floating button to return to DarkMSAL from legacy university LK or OWA
   const floatingBtn = document.createElement('button');
   floatingBtn.id = 'darkmsal-floating-toggle';
-  floatingBtn.innerHTML = '⚡ DarkMSAL';
+  floatingBtn.innerHTML = isMailDomain ? '⚡ DarkMSAL Почта' : '⚡ DarkMSAL';
   floatingBtn.title = 'Открыть DarkMSAL';
   floatingBtn.style.position = 'fixed';
   floatingBtn.style.bottom = '20px';

@@ -22,6 +22,12 @@ export const mailService = {
   async checkAuth() {
     const cachedUser = mailClient.currentUser || localStorage.getItem('msal_mail_currentUser');
 
+    // On mail.msal.ru: if document.cookie already contains OWA session cookies, activate immediately
+    if (typeof document !== 'undefined' && (document.cookie.includes('cadata') || document.cookie.includes('UserContext'))) {
+      await mailClient.ensureCanary();
+      return { isAuthenticated: true, username: cachedUser || 'Студент' };
+    }
+
     if (mailClient.canary && cachedUser) {
       return { isAuthenticated: true, username: cachedUser };
     }
@@ -46,7 +52,7 @@ export const mailService = {
       console.warn('[MailService] Silent auto-auth check notice:', err.message);
     }
 
-    const hasStoredCreds = Boolean(cryptoStorage.getMailCredentials() || cryptoStorage.getSavedCredentials()?.login);
+    const hasStoredCreds = Boolean(cryptoStorage.getMailCredentials() || (await cryptoStorage.getSavedCredentialsAsync())?.login);
     const hasStoredSession = Boolean(mailClient.canary || localStorage.getItem('msal_mail_cookies'));
 
     return {
@@ -287,10 +293,7 @@ export const mailService = {
           MaxEntriesReturned: limit
         },
         ParentFolderIds: [
-          {
-            __type: 'TargetFolderId:#Exchange',
-            BaseFolderId: parentFolderBase
-          }
+          parentFolderBase
         ]
       }
     };
@@ -326,21 +329,29 @@ export const mailService = {
   async getConversations({ folderId = 'inbox', offset = 0, limit = 50 } = {}) {
     const cacheKey = `mail_convs_${folderId}`;
     return await cacheService.withOfflineFallback(cacheKey, async () => {
+      let firstErr = null;
       try {
         const convs = await this.getConversationsByFindConversation({ folderId, offset, limit });
         if (Array.isArray(convs) && convs.length > 0) {
           return convs;
         }
       } catch (err) {
+        firstErr = err;
         console.warn('[MailService] FindConversation error, trying FindItem fallback:', err.message);
       }
 
       try {
-        return await this.getItemsByFindItem({ folderId, offset, limit });
+        const items = await this.getItemsByFindItem({ folderId, offset, limit });
+        if (Array.isArray(items)) {
+          return items;
+        }
       } catch (err2) {
         console.warn('[MailService] FindItem fallback also failed:', err2.message);
-        return [];
+        if (firstErr) throw firstErr;
+        throw err2;
       }
+
+      return [];
     });
   },
 
@@ -369,191 +380,108 @@ export const mailService = {
 
     const res = await mailClient.serviceCall('GetItem', payload);
     const item = res?.Body?.ResponseMessages?.Items?.[0]?.Items?.[0];
+    if (!item) return null;
 
-    if (!item) {
-      throw new Error('Письмо не найдено на сервере Exchange');
-    }
-
-    const bodyVal = this._extractItemBody(item);
+    const senderDisplay = item.From?.Mailbox?.Name || item.Sender?.Mailbox?.Name || 'Неизвестный отправитель';
+    const senderEmail = item.From?.Mailbox?.EmailAddress || item.Sender?.Mailbox?.EmailAddress || '';
+    const bodyContent = this._extractItemBody(item);
     const attachments = this._extractAttachments(item);
-    const toRecipients = (item.ToRecipients || []).map((r) => ({
-      name: r.Name || r.EmailAddress,
-      email: r.EmailAddress
-    }));
 
     return {
       id: item.ItemId?.Id || realItemId,
+      itemId: item.ItemId?.Id || realItemId,
       subject: item.Subject || '(Без темы)',
-      from: {
-        name: item.From?.Mailbox?.Name || item.Sender?.Mailbox?.Name || 'Неизвестный',
-        email: item.From?.Mailbox?.EmailAddress || ''
-      },
-      to: toRecipients,
-      dateTimeReceived: item.DateTimeReceived,
-      body: bodyVal,
+      sender: senderDisplay,
+      senderEmail,
+      deliveryTime: item.DateTimeReceived || item.DateTimeCreated,
+      body: bodyContent,
+      attachments,
       hasAttachments: attachments.length > 0,
-      attachments: attachments,
       isRead: Boolean(item.IsRead)
     };
   },
 
   /**
-   * Get full email message by ItemId or ConversationId (with offline caching)
+   * Get single email or conversation thread detail (with offline caching)
    */
   async getMessage(identifier) {
-    if (!identifier) throw new Error('Идентификатор письма обязателен');
+    if (!identifier) throw new Error('ID сообщения не указан');
     const cacheKey = `mail_msg_${identifier}`;
 
     return await cacheService.withOfflineFallback(cacheKey, async () => {
-      // 1. If it's a direct ItemId (starts with AAMk), fetch it directly
-      if (identifier.startsWith('AAMk')) {
-        try {
-          const itemRes = await this._fetchSingleItem(identifier);
-          if (itemRes && itemRes.body && itemRes.body.trim().length > 0) {
-            return itemRes;
+      // 1. Try GetConversationItems first (native thread view)
+      try {
+        const payload = {
+          __type: 'GetConversationItemsJsonRequest:#Exchange',
+          Header: {
+            __type: 'JsonRequestHeaders:#Exchange',
+            RequestServerVersion: 'Exchange2013'
+          },
+          Body: {
+            __type: 'GetConversationItemsRequest:#Exchange',
+            ItemShape: {
+              __type: 'ItemResponseShape:#Exchange',
+              BaseShape: 'AllProperties',
+              IncludeMimeContent: false
+            },
+            Conversations: [
+              {
+                __type: 'ConversationNode:#Exchange',
+                ConversationId: { __type: 'ItemId:#Exchange', Id: identifier }
+              }
+            ]
           }
-          if (itemRes) return itemRes;
-        } catch (err) {
-          console.warn('[MailService] _fetchSingleItem failed for AAMk:', err.message);
+        };
+
+        const res = await mailClient.serviceCall('GetConversationItems', payload);
+        const convResp = res?.Body?.ResponseMessages?.Items?.[0];
+        const nodes = convResp?.Conversation?.ConversationNodes || [];
+
+        const messages = [];
+        for (const node of nodes) {
+          const items = node.Items || [];
+          for (const it of items) {
+            const senderDisplay = it.From?.Mailbox?.Name || it.Sender?.Mailbox?.Name || 'Неизвестный отправитель';
+            const senderEmail = it.From?.Mailbox?.EmailAddress || it.Sender?.Mailbox?.EmailAddress || '';
+            const bodyContent = this._extractItemBody(it);
+            const attachments = this._extractAttachments(it);
+
+            messages.push({
+              id: it.ItemId?.Id || identifier,
+              itemId: it.ItemId?.Id,
+              subject: it.Subject || '(Без темы)',
+              sender: senderDisplay,
+              senderEmail,
+              deliveryTime: it.DateTimeReceived || it.DateTimeCreated,
+              body: bodyContent,
+              attachments,
+              hasAttachments: attachments.length > 0,
+              isRead: Boolean(it.IsRead)
+            });
+          }
         }
+
+        if (messages.length > 0) {
+          const latest = messages[messages.length - 1];
+          return {
+            ...latest,
+            threadMessages: messages
+          };
+        }
+      } catch (convErr) {
+        console.warn('[MailService] GetConversationItems error, falling back to GetItem:', convErr.message);
       }
 
-      // 2. If it's a ConversationId (starts with AAQk) or fallback to conversation nodes
-      if (identifier.startsWith('AAQk')) {
-        try {
-          const convRes = await this.getConversationItems(identifier);
-          if (convRes && convRes.messages && convRes.messages.length > 0) {
-            const msgWithBody = [...convRes.messages].reverse().find(m => m.body && m.body.trim().length > 0);
-            if (msgWithBody) return msgWithBody;
-            const lastMsg = convRes.messages[convRes.messages.length - 1];
-            if (lastMsg?.id && lastMsg.id.startsWith('AAMk')) {
-              try {
-                return await this._fetchSingleItem(lastMsg.id);
-              } catch (_) {}
-            }
-            return lastMsg;
-          }
-        } catch (convErr) {
-          console.warn('[MailService] GetConversationItems failed:', convErr.message);
-        }
-      }
-
-      // 3. Fallback: try calling _fetchSingleItem with whatever ID was provided
+      // 2. Direct GetItem Fallback
       return await this._fetchSingleItem(identifier);
     });
   },
 
   /**
-   * Get all messages in a Conversation thread
-   */
-  async getConversationItems(conversationId) {
-    const payload = {
-      __type: 'GetConversationItemsJsonRequest:#Exchange',
-      Header: {
-        __type: 'JsonRequestHeaders:#Exchange',
-        RequestServerVersion: 'Exchange2013'
-      },
-      Body: {
-        __type: 'GetConversationItemsRequest:#Exchange',
-        ItemShape: {
-          __type: 'ItemResponseShape:#Exchange',
-          BaseShape: 'AllProperties',
-          IncludeMimeContent: false
-        },
-        Conversations: [
-          {
-            __type: 'ConversationRequestType:#Exchange',
-            ConversationId: {
-              __type: 'ItemId:#Exchange',
-              Id: conversationId
-            }
-          }
-        ]
-      }
-    };
-
-    const res = await mailClient.serviceCall('GetConversationItems', payload);
-    const convNode = res?.Body?.ResponseMessages?.Items?.[0]?.Conversation;
-    const conversationNodes = convNode?.ConversationNodes || [];
-
-    const messages = [];
-    for (const node of conversationNodes) {
-      const items = node.Items || [];
-      for (const item of items) {
-        messages.push({
-          id: item.ItemId?.Id,
-          subject: item.Subject || convNode?.ConversationTopic || '(Без темы)',
-          from: {
-            name: item.From?.Mailbox?.Name || item.Sender?.Mailbox?.Name || 'Неизвестный',
-            email: item.From?.Mailbox?.EmailAddress || ''
-          },
-          dateTimeReceived: item.DateTimeReceived,
-          body: this._extractItemBody(item),
-          hasAttachments: Boolean(item.HasAttachments),
-          attachments: this._extractAttachments(item),
-          isRead: Boolean(item.IsRead)
-        });
-      }
-    }
-
-    return {
-      conversationId: convNode?.ConversationId?.Id || conversationId,
-      topic: convNode?.ConversationTopic || '(Без темы)',
-      messages
-    };
-  },
-
-  /**
-   * Send new email
-   */
-  async sendEmail({ to, subject, body, isHtml = true }) {
-    const toRecipients = Array.isArray(to) ? to : [to];
-    const toAddresses = toRecipients.map((email) => ({
-      Mailbox: {
-        __type: 'EmailAddressType:#Exchange',
-        EmailAddress: email.trim()
-      }
-    }));
-
-    const payload = {
-      __type: 'CreateItemJsonRequest:#Exchange',
-      Header: {
-        __type: 'JsonRequestHeaders:#Exchange',
-        RequestServerVersion: 'Exchange2013'
-      },
-      Body: {
-        __type: 'CreateItemRequest:#Exchange',
-        MessageDisposition: 'SendAndSaveCopy',
-        SavedItemFolderId: {
-          __type: 'TargetFolderId:#Exchange',
-          BaseFolderId: {
-            __type: 'DistinguishedFolderId:#Exchange',
-            Id: 'sentitems'
-          }
-        },
-        Items: [
-          {
-            __type: 'Message:#Exchange',
-            Subject: subject || '(Без темы)',
-            Body: {
-              __type: 'BodyContentType:#Exchange',
-              BodyType: isHtml ? 'HTML' : 'Text',
-              Value: isHtml ? (body.includes('<') ? body : `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 14px;">${body.replace(/\n/g, '<br/>')}</div>`) : (body || '')
-            },
-            ToRecipients: toAddresses
-          }
-        ]
-      }
-    };
-
-    return await mailClient.serviceCall('CreateItem', payload);
-  },
-
-  /**
-   * Move item to Deleted Items
+   * Delete message / conversation (moves to deleteditems)
    */
   async deleteItem(itemId) {
-    if (!itemId) throw new Error('itemId обязателен');
+    if (!itemId) throw new Error('ID для удаления не указан');
 
     const payload = {
       __type: 'DeleteItemJsonRequest:#Exchange',
@@ -574,191 +502,135 @@ export const mailService = {
   },
 
   /**
-   * Download attachment by AttachmentId
+   * Create and send message
    */
-  async getAttachment(attachmentId, fileName, contentType) {
-    return await mailClient.downloadAttachment(attachmentId, fileName, contentType);
+  async sendMessage({ to, subject = '', body = '', cc = [], bcc = [] }) {
+    if (!to) throw new Error('Не указан получатель (Кому)');
+
+    const toRecipients = (Array.isArray(to) ? to : [to]).map(addr => ({
+      Mailbox: {
+        __type: 'EmailAddress:#Exchange',
+        EmailAddress: addr.trim(),
+        RoutingType: 'SMTP'
+      }
+    }));
+
+    const ccRecipients = (Array.isArray(cc) ? cc : (cc ? [cc] : [])).map(addr => ({
+      Mailbox: {
+        __type: 'EmailAddress:#Exchange',
+        EmailAddress: addr.trim(),
+        RoutingType: 'SMTP'
+      }
+    }));
+
+    const bccRecipients = (Array.isArray(bcc) ? bcc : (bcc ? [bcc] : [])).map(addr => ({
+      Mailbox: {
+        __type: 'EmailAddress:#Exchange',
+        EmailAddress: addr.trim(),
+        RoutingType: 'SMTP'
+      }
+    }));
+
+    const payload = {
+      __type: 'CreateItemJsonRequest:#Exchange',
+      Header: {
+        __type: 'JsonRequestHeaders:#Exchange',
+        RequestServerVersion: 'Exchange2013'
+      },
+      Body: {
+        __type: 'CreateItemRequest:#Exchange',
+        MessageDisposition: 'SendAndSaveCopy',
+        SavedItemFolderId: {
+          __type: 'TargetFolderId:#Exchange',
+          BaseFolderId: { __type: 'DistinguishedFolderId:#Exchange', Id: 'sentitems' }
+        },
+        Items: [
+          {
+            __type: 'Message:#Exchange',
+            Subject: subject,
+            Body: {
+              __type: 'BodyContent:#Exchange',
+              BodyType: 'HTML',
+              Value: body
+            },
+            ToRecipients: toRecipients,
+            CcRecipients: ccRecipients,
+            BccRecipients: bccRecipients
+          }
+        ]
+      }
+    };
+
+    return await mailClient.serviceCall('CreateItem', payload);
   },
 
   /**
-   * Cached address list id from GetPeopleFilters
-   */
-  _cachedAddressListId: null,
-
-  /**
-   * Search recipients (students, teachers, staff) via Exchange Global Address List (GAL) / FindPeople
-   * Supports resolving by surname / name (e.g. 'Иванов') returning matches with email addresses and roles.
+   * Search recipients in University Exchange Directory (GAL / FindPeople)
    */
   async searchRecipients(query) {
-    if (!query || typeof query !== 'string' || query.trim().length < 2) {
-      return [];
-    }
+    const trimmed = (query || '').trim();
+    if (!trimmed || trimmed.length < 2) return [];
 
-    const trimmed = query.trim();
-
-    // Strategy 1: FindPeople with QueryString
     try {
       const payload = {
         __type: 'FindPeopleJsonRequest:#Exchange',
         Header: {
           __type: 'JsonRequestHeaders:#Exchange',
-          RequestServerVersion: 'Exchange2013',
-          TimeZoneContext: {
-            __type: 'TimeZoneContext:#Exchange',
-            TimeZoneDefinition: {
-              __type: 'TimeZoneDefinitionType:#Exchange',
-              Id: 'UTC'
-            }
-          }
+          RequestServerVersion: 'Exchange2013'
         },
         Body: {
           __type: 'FindPeopleRequest:#Exchange',
-          PersonaShape: {
-            __type: 'PersonaResponseShape:#Exchange',
-            BaseShape: 'Default'
-          },
           IndexedPageItemView: {
             __type: 'IndexedPageView:#Exchange',
             BasePoint: 'Beginning',
             Offset: 0,
-            MaxEntriesReturned: 30
+            MaxEntriesReturned: 12
           },
           QueryString: trimmed,
-          SearchScope: 'All'
+          PersonaShape: {
+            __type: 'PersonaResponseShape:#Exchange',
+            BaseShape: 'Default'
+          }
         }
       };
-
-      if (this._cachedAddressListId) {
-        payload.Body.ParentFolderId = {
-          __type: 'TargetFolderId:#Exchange',
-          BaseFolderId: {
-            __type: 'AddressListId:#Exchange',
-            Id: this._cachedAddressListId
-          }
-        };
-      }
 
       const res = await mailClient.serviceCall('FindPeople', payload);
-      const resultSet = res?.Body?.ResultSet || res?.Body?.ResponseMessages?.Items?.[0]?.ResultSet || [];
+      const personas = res?.Body?.ResultSet || res?.Body?.ResponseMessages?.Items?.[0]?.ResultSet || [];
 
-      if (Array.isArray(resultSet) && resultSet.length > 0) {
-        return this._formatPersonas(resultSet);
-      }
-    } catch (err) {
-      console.warn('[MailService] FindPeople direct search failed, trying with GetPeopleFilters:', err.message);
-    }
+      return personas.map(p => {
+        const displayName = p.DisplayName || p.PersonaId?.Id || 'Студент / Сотрудник';
+        const email = p.EmailAddress?.EmailAddress || p.EmailAddresses?.[0]?.EmailAddress || '';
+        const title = p.Title || p.Department || '';
+        const isTeacher = Boolean(
+          (title && (title.toLowerCase().includes('преподаватель') || title.toLowerCase().includes('доцент') || title.toLowerCase().includes('профессор') || title.toLowerCase().includes('кафедра'))) ||
+          (p.Department && p.Department.toLowerCase().includes('кафедр'))
+        );
+        // Student logins always carry digits (e2029123, s2029913). A digit-free address
+        // belongs to faculty or administration, so the "Студент" badge must not be shown.
+        const isStaff = !/\d/.test(email);
 
-    // Strategy 2: If address list was not cached, try GetPeopleFilters to locate Global Address List ID
-    try {
-      if (!this._cachedAddressListId) {
-        const filtersRes = await mailClient.serviceCall('GetPeopleFilters', {});
-        const filters = Array.isArray(filtersRes?.Body) ? filtersRes.Body : (filtersRes?.Body?.AddressLists || filtersRes?.Body?.Filters || []);
-        if (Array.isArray(filters) && filters.length > 0) {
-          const gal = filters.find(f => (f.DisplayName || '').toLowerCase().includes('global') || (f.DisplayName || '').toLowerCase().includes('все') || (f.DisplayName || '').toLowerCase().includes('адрес'));
-          this._cachedAddressListId = gal?.FolderId?.Id || filters[0]?.FolderId?.Id || filters[0]?.Id;
-        }
-      }
-
-      if (this._cachedAddressListId) {
-        const retryPayload = {
-          __type: 'FindPeopleJsonRequest:#Exchange',
-          Header: {
-            __type: 'JsonRequestHeaders:#Exchange',
-            RequestServerVersion: 'Exchange2013'
-          },
-          Body: {
-            __type: 'FindPeopleRequest:#Exchange',
-            PersonaShape: {
-              __type: 'PersonaResponseShape:#Exchange',
-              BaseShape: 'Default'
-            },
-            IndexedPageItemView: {
-              __type: 'IndexedPageView:#Exchange',
-              BasePoint: 'Beginning',
-              Offset: 0,
-              MaxEntriesReturned: 30
-            },
-            ParentFolderId: {
-              __type: 'TargetFolderId:#Exchange',
-              BaseFolderId: {
-                __type: 'AddressListId:#Exchange',
-                Id: this._cachedAddressListId
-              }
-            },
-            QueryString: trimmed
-          }
+        return {
+          displayName,
+          email,
+          title,
+          isTeacher,
+          isStaff,
+          initials: displayName.slice(0, 2).toUpperCase()
         };
-        const retryRes = await mailClient.serviceCall('FindPeople', retryPayload);
-        const retryResults = retryRes?.Body?.ResultSet || retryRes?.Body?.ResponseMessages?.Items?.[0]?.ResultSet || [];
-        if (Array.isArray(retryResults) && retryResults.length > 0) {
-          return this._formatPersonas(retryResults);
-        }
-      }
-    } catch (filterErr) {
-      console.warn('[MailService] GetPeopleFilters / FindPeople fallback notice:', filterErr.message);
+      })
+        .filter(p => Boolean(p.email))
+        // Faculty and administration (no digits in the address) go first.
+        .sort((a, b) => Number(b.isStaff) - Number(a.isStaff));
+    } catch (err) {
+      console.warn('[MailService] FindPeople directory lookup warning:', err.message);
+      return [];
     }
-
-    // Strategy 3: ResolveNames fallback
-    try {
-      const resolvePayload = {
-        __type: 'ResolveNamesJsonRequest:#Exchange',
-        Header: {
-          __type: 'JsonRequestHeaders:#Exchange',
-          RequestServerVersion: 'Exchange2013'
-        },
-        Body: {
-          __type: 'ResolveNamesRequest:#Exchange',
-          ReturnFullContactData: true,
-          SearchScope: 'ActiveDirectory',
-          UnresolvedEntry: trimmed
-        }
-      };
-      const resResolve = await mailClient.serviceCall('ResolveNames', resolvePayload);
-      const resolutionSet = resResolve?.Body?.ResponseMessages?.Items?.[0]?.ResolutionSet?.Resolution || [];
-      if (Array.isArray(resolutionSet) && resolutionSet.length > 0) {
-        return resolutionSet.map(r => {
-          const mb = r.Mailbox || {};
-          const email = mb.EmailAddress || '';
-          const name = mb.Name || email;
-          const isTeacher = !email.toLowerCase().startsWith('s') && !name.toLowerCase().startsWith('s');
-          return {
-            id: email || name,
-            displayName: name,
-            email: email,
-            title: r.Contact?.JobTitle || (isTeacher ? 'Преподаватель / Сотрудник' : 'Студент'),
-            department: r.Contact?.Department || '',
-            isTeacher
-          };
-        }).filter(r => r.email);
-      }
-    } catch (resolveErr) {
-      console.warn('[MailService] ResolveNames notice:', resolveErr.message);
-    }
-
-    return [];
   },
 
-  _formatPersonas(resultSet) {
-    const list = [];
-    for (const p of resultSet) {
-      const email = p.EmailAddress?.EmailAddress || p.EmailAddresses?.[0]?.EmailAddress;
-      if (!email) continue;
-      const displayName = p.DisplayName || p.EmailAddress?.Name || email;
-      const isStudent = email.toLowerCase().startsWith('s') || (/^[sс]d{7}/i).test(email);
-      const isTeacher = !isStudent;
-
-      list.push({
-        id: p.PersonaId?.Id || email,
-        displayName: displayName,
-        email: email,
-        title: p.Title || (isTeacher ? 'Преподаватель / Сотрудник' : 'Студент'),
-        department: p.Department || '',
-        isTeacher
-      });
-    }
-    return list;
-  },
-
+  /**
+   * Download attachment helper
+   */
+  async getAttachment(attachmentId, fileName = 'attachment', contentType = 'application/octet-stream') {
+    return await mailClient.downloadAttachment(attachmentId, fileName, contentType);
+  }
 };
-
-export default mailService;

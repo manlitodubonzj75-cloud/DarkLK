@@ -152,19 +152,6 @@ export const SettingsPage = () => {
     }
   };
 
-  const getInitials = (name = '') => {
-    if (!name || typeof name !== 'string') return '??';
-    const parts = name.trim().split(/\s+/);
-    if (parts.length >= 2 && parts[0] && parts[1]) {
-      return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
-    }
-    return name.slice(0, 2).toUpperCase();
-  };
-
-  const photoUrl = (typeof user?.photo === 'string' && user.photo.trim())
-    ? (user.photo.startsWith('http') ? user.photo : `https://lk.msal.ru:3443/${user.photo}`)
-    : null;
-
   return (
     <div className="space-y-6 max-w-xl mx-auto">
       {/* Title */}
@@ -174,40 +161,6 @@ export const SettingsPage = () => {
           Управление профилем, внешним видом и навигацией
         </p>
       </div>
-
-      {/* User Profile Card */}
-      <Card className="p-6 flex flex-col sm:flex-row items-center sm:items-start space-y-4 sm:space-y-0 sm:space-x-5 text-center sm:text-left">
-        {photoUrl ? (
-          <img
-            src={photoUrl}
-            alt="Profile"
-            className="w-20 h-20 rounded-full object-cover border-2 border-accent shrink-0 shadow-sm"
-          />
-        ) : (
-          <div className="w-20 h-20 rounded-full bg-primary text-white flex items-center justify-center font-black text-2xl shrink-0 shadow-sm">
-            {getInitials(user?.name)}
-          </div>
-        )}
-
-        <div className="flex-1 min-w-0">
-          <h2 className="text-xl font-black text-dark">{user?.name || 'Имя не указано'}</h2>
-          <p className="text-xs font-semibold text-secondary mt-0.5">
-            {user?.department || user?.speciality || 'Институт правоведения МГЮА'}
-          </p>
-          <div className="flex flex-wrap gap-2 justify-center sm:justify-start mt-3">
-            {user?.group && (
-              <span className="px-3 py-1 bg-bg border border-border rounded-lg text-xs font-bold text-dark">
-                Группа: {user.group}
-              </span>
-            )}
-            {user?.course && (
-              <span className="px-3 py-1 bg-bg border border-border rounded-lg text-xs font-bold text-dark">
-                {user.course} курс
-              </span>
-            )}
-          </div>
-        </div>
-      </Card>
 
       {/* Account Info Details */}
       <Card className="p-0 overflow-hidden divide-y divide-border">

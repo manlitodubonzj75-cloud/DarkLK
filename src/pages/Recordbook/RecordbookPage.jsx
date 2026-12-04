@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useAuth } from '../../context/AuthContext';
-import { lkService, formatDisplayDate, cacheService, filterSemesterProgress, detectActiveSemester } from '../../api';
+import { lkService, scheduleService, formatDisplayDate, formatLessonTime, cacheService, filterSemesterProgress, detectActiveSemester, matchDiscipline } from '../../api';
 import { Card } from '../../components/common/Card';
 import { Badge } from '../../components/common/Badge';
 import { Icons } from '../../components/common/Icons';
@@ -85,6 +85,81 @@ const getControlTypeInfo = (typeStr = '') => {
   };
 };
 
+// Today as YYYY-MM-DD (local time)
+const todayISOString = () => {
+  const d = new Date();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${mm}-${dd}`;
+};
+
+// Short session date for the badge: "22 декабря" (no year).
+const formatSessionDate = (dateStr) => {
+  if (!dateStr) return '';
+  const d = new Date(dateStr);
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+};
+
+// A discipline belongs in the recordbook only when the semester actually ends with a
+// graded control for it. Curriculum types like "Семинар" (electives по физкультуре in odd
+// semesters, practices) carry no итоговый контроль, so they are skipped. This is derived
+// purely from the curriculum data, with no discipline names hardcoded.
+const isGradedControlType = (typeStr) => {
+  const t = (typeStr || '').toLowerCase().trim();
+  if (!t) return true; // unknown type: keep it rather than silently dropping a graded discipline
+  if (t.includes('семинар')) return false;
+  return (
+    t.includes('экзамен') ||
+    t.includes('зачет') ||
+    t.includes('зачёт') ||
+    t.includes('дифференцирован') ||
+    t.includes('курсов') ||
+    t.includes('практик')
+  );
+};
+
+// Progress rows exist for upcoming semesters, so this is where the type rule bites.
+// ДПО/факультативы (additionalEducation) never end up in the recordbook.
+const isGradedProgressDiscipline = (d) => {
+  if (!d) return false;
+  if (d.additionalEducation) return false;
+  return isGradedControlType(d.type || d.controlType);
+};
+
+// Session (credit/exam) slot for a discipline, taken from the schedule cache.
+// Prefers the nearest upcoming slot, otherwise the most recent one.
+const findSessionSlot = (exams, disciplineName) => {
+  if (!Array.isArray(exams) || exams.length === 0 || !disciplineName) return null;
+  const matches = exams.filter(e => e && e.date && matchDiscipline(e.discipline, disciplineName));
+  if (matches.length === 0) return null;
+  const today = todayISOString();
+  return matches.find(e => e.date >= today) || matches[matches.length - 1];
+};
+
+// Sort entries so the nearest known exam/credit date lands on top. Already-passed
+// dates follow (most recent first), entries with no date keep their order at the end.
+const sortBySessionDate = (entries, exams) => {
+  const today = todayISOString();
+  return entries
+    .map((entry, index) => ({
+      entry,
+      index,
+      date: findSessionSlot(exams, entry.discipline || entry.name)?.date || ''
+    }))
+    .sort((a, b) => {
+      const aFuture = Boolean(a.date) && a.date >= today;
+      const bFuture = Boolean(b.date) && b.date >= today;
+      if (aFuture && bFuture) return a.date.localeCompare(b.date) || a.index - b.index;
+      if (aFuture !== bFuture) return aFuture ? -1 : 1;
+      if (a.date && b.date) return b.date.localeCompare(a.date) || a.index - b.index;
+      if (a.date) return -1;
+      if (b.date) return 1;
+      return a.index - b.index;
+    })
+    .map((x) => x.entry);
+};
+
 // Helper for exam/credit date status
 const getExamDateInfo = (dateStr) => {
   const formatted = formatDisplayDate(dateStr);
@@ -141,8 +216,28 @@ export const RecordbookPage = () => {
   const [rawRecordbook, setRawRecordbook] = useState(() => (Array.isArray(initialRecordbook) ? initialRecordbook : []));
   const [studentInfo, setStudentInfo] = useState(getCachedStudentInfo);
 
+  // Session (credit/exam) slots from the schedule cache — used to show real dates
+  // in the recordbook, since the recordbook payload itself carries no dates.
+  const [sessionExams, setSessionExams] = useState(() => {
+    try {
+      return scheduleService.getCachedSessionExams() || [];
+    } catch (_) {
+      return [];
+    }
+  });
+
   // View toggle: false = 'По семестрам' | true = 'Вся зачётка'
   const [viewAllRecordbook, setViewAllRecordbook] = useState(false);
+
+  // Session slots from the schedule belong to the semester that is running now.
+  // Attaching them to every semester would show the 5th-semester exam dates on the 6th.
+  const activeSemester = useMemo(() => {
+    try {
+      return detectActiveSemester(rawRecordbook, user, studentInfo).semester;
+    } catch (_) {
+      return null;
+    }
+  }, [rawRecordbook, user, studentInfo]);
 
   // Determine current active course
   const currentCourse = useMemo(() => {
@@ -246,12 +341,22 @@ export const RecordbookPage = () => {
     };
   }, [selectedSemester]);
 
+  // Session slots describe the session of the semester that is running right now, so
+  // they are meaningful only for that semester. For any other semester the dates would
+  // be borrowed from the current one (the 6th taking the 5th's exams), which is wrong.
+  const semesterExams = useMemo(() => {
+    if (!activeSemester || !selectedSemester) return [];
+    return Number(selectedSemester) === Number(activeSemester) ? sessionExams : [];
+  }, [sessionExams, activeSemester, selectedSemester]);
+
   // 1. Disciplines strictly for selected semester (matching semester, never falling back to another semester)
   const currentSemesterDisciplines = useMemo(() => {
     if (!selectedSemester) return [];
 
     // Filter recordbook items strictly belonging to selected semester
     const fromRecordbook = (rawRecordbook || []).filter(e => {
+      // Recordbook rows exist only for disciplines that already got a real grade,
+      // so they are authoritative and kept as-is (semester match only).
       const s = Number(e.semester);
       if (s === selectedSemester) return true;
       // In case 1C stored semester relative to course (1 or 2):
@@ -269,6 +374,7 @@ export const RecordbookPage = () => {
 
     if (Array.isArray(progressDisciplines)) {
       progressDisciplines.forEach(pd => {
+        if (!isGradedProgressDiscipline(pd)) return;
         const pName = (pd.discipline || pd.name || '').toLowerCase().trim();
         if (pName && !existingNames.has(pName)) {
           merged.push({
@@ -285,8 +391,8 @@ export const RecordbookPage = () => {
       });
     }
 
-    return merged;
-  }, [rawRecordbook, progressDisciplines, selectedSemester, selectedCourse]);
+    return sortBySessionDate(merged, semesterExams);
+  }, [rawRecordbook, progressDisciplines, selectedSemester, selectedCourse, semesterExams]);
 
   // 2. All graded exams & credits (with actual valid positive or negative grades) across all semesters
   const gradedEntries = useMemo(() => {
@@ -301,10 +407,11 @@ export const RecordbookPage = () => {
     }
     setError(null);
     try {
-      const [recordbookResp, studentInfoResp, progressResp] = await Promise.allSettled([
+      const [recordbookResp, studentInfoResp, progressResp, examsResp] = await Promise.allSettled([
         lkService.getRecordbook(),
         lkService.getStudentInfo(),
         lkService.getProgress(selectedCourse, selectedSemester),
+        scheduleService.getSessionExams(),
       ]);
 
       if (recordbookResp.status === 'fulfilled' && Array.isArray(recordbookResp.value)) {
@@ -318,6 +425,9 @@ export const RecordbookPage = () => {
         if (filtered && filtered.length > 0) {
           setProgressDisciplines(filtered);
         }
+      }
+      if (examsResp.status === 'fulfilled' && Array.isArray(examsResp.value)) {
+        setSessionExams(examsResp.value);
       }
     } catch (err) {
       setError(err.message || 'Не удалось загрузить данные зачётной книжки');
@@ -454,8 +564,13 @@ export const RecordbookPage = () => {
             {currentSemesterDisciplines.map((entry, idx) => {
               const gradeInfo = getGradeBadge(entry.grade || entry.mark);
               const controlInfo = getControlTypeInfo(entry.type);
-              const dateInfo = getExamDateInfo(entry.date);
+              const sessionSlot = findSessionSlot(semesterExams, entry.discipline || entry.name);
+              const dateInfo = getExamDateInfo(sessionSlot?.date || entry.date);
               const isPassed = Boolean(gradeInfo);
+              const sessionDateText = sessionSlot?.date ? formatSessionDate(sessionSlot.date) : '';
+              const sessionTimeText = sessionSlot?.start ? formatLessonTime(sessionSlot.start) : '';
+              const hasSessionDate = Boolean(sessionDateText);
+              const passedDateText = formatDisplayDate(entry.date);
 
               return (
                 <Card key={entry.guid || entry.id || idx} className="p-4 sm:p-5 dark:bg-[#1F2430] dark:border-[#2B3242]">
@@ -474,6 +589,10 @@ export const RecordbookPage = () => {
                         <Badge type={gradeInfo.type}>
                           {gradeInfo.text}
                         </Badge>
+                      ) : hasSessionDate ? (
+                        <span className="px-2.5 py-0.5 text-xs font-semibold rounded-full border border-primary/30 text-primary dark:text-[#38BDF8] bg-primary/10">
+                          {sessionTimeText ? `${sessionTimeText} ` : ''}{sessionDateText}
+                        </span>
                       ) : (
                         <span className="px-2.5 py-0.5 text-xs font-semibold rounded-full border border-amber-500/30 text-amber-600 dark:text-amber-400 bg-amber-500/10">
                           В плане сессии
@@ -490,19 +609,25 @@ export const RecordbookPage = () => {
                       {entry.teacher || 'Преподаватель кафедры'}
                     </span>
 
-                    {dateInfo.isKnown ? (
+                    {isPassed ? (
                       <div className="flex items-center space-x-1.5 font-semibold text-textMuted dark:text-[#8E98A8]">
                         <Icons.Calendar size={13} className="text-primary dark:text-[#38BDF8]" />
-                        <span>{isPassed ? 'Сдано:' : 'Дата:'} {dateInfo.formattedText}</span>
-                        {dateInfo.subtext && (
-                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                            dateInfo.isToday
-                              ? 'bg-rose-500 text-white animate-pulse'
-                              : 'bg-primary/20 text-primary dark:text-[#38BDF8]'
-                          }`}>
-                            {dateInfo.subtext}
-                          </span>
-                        )}
+                        <span>{passedDateText ? `Сдано: ${passedDateText}` : 'Сдано'}</span>
+                      </div>
+                    ) : hasSessionDate ? (
+                      dateInfo.subtext && (
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                          dateInfo.isToday
+                            ? 'bg-rose-500 text-white animate-pulse'
+                            : 'bg-primary/20 text-primary dark:text-[#38BDF8]'
+                        }`}>
+                          {dateInfo.subtext}
+                        </span>
+                      )
+                    ) : dateInfo.isKnown ? (
+                      <div className="flex items-center space-x-1.5 font-semibold text-textMuted dark:text-[#8E98A8]">
+                        <Icons.Calendar size={13} className="text-primary dark:text-[#38BDF8]" />
+                        <span>Дата: {dateInfo.formattedText}</span>
                       </div>
                     ) : (
                       <span className="text-textMuted dark:text-[#8E98A8] flex items-center space-x-1">

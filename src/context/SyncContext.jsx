@@ -42,12 +42,7 @@ export const SyncProvider = ({ children }) => {
 
   // 1. Synchronously pre-seed from cache for 0ms cold-start
   const [dashboardData, setDashboardData] = useState(() => {
-    const mondayISO = formatISODate(currentMonday);
-    const toDate = new Date(currentMonday);
-    toDate.setDate(currentMonday.getDate() + 6);
-    const sundayISO = formatISODate(toDate);
-
-    const cachedWeek = cacheService.get(`schedule_${mondayISO}_${sundayISO}`);
+    const cachedWeek = scheduleService.getCachedWeek(currentMonday);
     const todayLessons = scheduleService.extractTodayLessons(cachedWeek, todayISO);
 
     const activeSem = detectActiveSemester([], user).semester;
@@ -79,11 +74,6 @@ export const SyncProvider = ({ children }) => {
     setIsSyncing(true);
     setSyncError(null);
 
-    const mondayISO = formatISODate(currentMonday);
-    const toDate = new Date(currentMonday);
-    toDate.setDate(currentMonday.getDate() + 6);
-    const sundayISO = formatISODate(toDate);
-
     try {
       const [scheduleRes, progressRes, studentInfoRes, recordbookRes] = await Promise.allSettled([
         scheduleService.getScheduleWeek(currentMonday, { forceRefresh: force }),
@@ -94,7 +84,7 @@ export const SyncProvider = ({ children }) => {
 
       const weekData = scheduleRes.status === 'fulfilled' && Array.isArray(scheduleRes.value)
         ? scheduleRes.value
-        : cacheService.get(`schedule_${mondayISO}_${sundayISO}`);
+        : scheduleService.getCachedWeek(currentMonday);
 
       const activeSem = detectActiveSemester([], user).semester;
       const progressData = progressRes.status === 'fulfilled' && progressRes.value
