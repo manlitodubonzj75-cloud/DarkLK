@@ -66,6 +66,8 @@ const header = `// ==UserScript==
 // @connect      lk.msal.ru
 // @connect      *.msal.ru
 // @connect      *
+// @updateURL    https://raw.githubusercontent.com/manlitodubonzj75-cloud/DarkLK/main/release/darkmsal.user.js
+// @downloadURL  https://raw.githubusercontent.com/manlitodubonzj75-cloud/DarkLK/main/release/darkmsal.user.js
 // @icon         https://raw.githubusercontent.com/manlitodubonzj75-cloud/DarkLK/main/public/logo.png
 // ==/UserScript==
 `;
